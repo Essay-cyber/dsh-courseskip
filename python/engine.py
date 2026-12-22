@@ -572,9 +572,33 @@ class CourseSkipEngine:
                 self._trigger_completed()
                 return
 
-        switched = self._switch_next_video()
+        switched = False
+        for attempt in range(3):
+            if self._stop_flag.is_set():
+                return
+            switched = self._switch_next_video()
+            if switched:
+                break
+            if attempt < 2:
+                self.log(f"未立即找到下一集按钮，等待 2 秒后重试（第 {attempt + 1}/3 次）...")
+                if self._stop_flag.wait(timeout=2.0):
+                    return
+
         if not switched:
-            self._trigger_completed()
+            # 二次核对页面是否仍有未完成课程：避免切集偶发失败被误判为“全部刷完”
+            has_unfinished = False
+            if self.mode == "web":
+                try:
+                    probed_end = self.web_backend.probe_state() or {}
+                    has_unfinished = bool(probed_end.get("has_unfinished_hint"))
+                except Exception:
+                    pass
+            if has_unfinished:
+                self._trigger_exception(
+                    "页面显示课程尚未 100% 完成，但连续 3 次未找到下一集按钮（可能下一章节被折叠或需手动切换），已暂停并提醒。"
+                )
+            else:
+                self._trigger_completed()
             return
 
         self.log("已触发切换下一个视频，等待新视频加载并校验页面切换...")
@@ -677,19 +701,27 @@ class CourseSkipEngine:
                     else:
                         stagnant_ticks = 0
 
-                    # 3. 若未记录当前视频时长，且页面检测到了视频时长，则记录并开始计时
+                    # 3. 若未记录当前视频时长，且页面检测到了视频时长，则记录并开始计时；
+                    #    若已开始计时，实时用网页真实 <video> 剩余时长校准，防止网络缓冲卡顿导致挂钟提前归零误切集
                     with self._lock:
                         self.current_video_title = title
-                        if not self.tracker.active and video.get("found") and float(video.get("duration") or 0) > 0:
+                        if video.get("found") and float(video.get("duration") or 0) > 0:
                             rem = float(video.get("remaining") or 0)
-                            if rem <= 1.2 or video.get("ended"):
-                                # 视频已看完，直接进入结束切集流程
-                                self.tracker.record(0.1, title)
-                                self.log(f"检测到当前视频已播放完成（{title}），准备切下一集...")
-                            else:
-                                self.tracker.record(max(1.0, rem), title)
-                                self.log(f"已自动记录网页视频时长：{rem:.1f}s（总长 {float(video['duration']):.1f}s）")
-                        finished = self.tracker.is_finished() or (video.get("found") and bool(video.get("ended")))
+                            if not self.tracker.active:
+                                if rem <= 1.2 or video.get("ended"):
+                                    self.tracker.record(0.1, title)
+                                    self.log(f"检测到当前视频已播放完成（{title}），准备切下一集...")
+                                else:
+                                    self.tracker.record(max(1.0, rem), title)
+                                    self.log(f"已自动记录网页视频时长：{rem:.1f}s（总长 {float(video['duration']):.1f}s）")
+                            elif not video.get("ended") and rem > 2.5 and self.tracker.remaining_sec() <= 1.0:
+                                # 缓冲/掉帧导致本地倒计时比视频实际进度更快：用真实剩余时长校准
+                                self.tracker.record(rem, title)
+                                self.log(f"视频实际尚余 {rem:.1f}s（可能发生网络缓冲），已自动校准倒计时避免提前切集。")
+                        if video.get("found") and float(video.get("duration") or 0) > 0:
+                            finished = bool(video.get("ended")) or float(video.get("remaining") or 0) <= 1.2
+                        else:
+                            finished = self.tracker.is_finished()
 
                     if finished:
                         last_video_time = None

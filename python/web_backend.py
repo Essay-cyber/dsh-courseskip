@@ -408,17 +408,34 @@ class WebCDPBackend:
             }
           }
 
-          // 跨同源 iframe 检测可见习题（排除普通评论输入框）
-          const inputs = docs.flatMap(d => Array.from(d.querySelectorAll('input[type="radio"], input[type="checkbox"]'))).filter(isVisible);
-          const quizContainers = docs.flatMap(d => Array.from(d.querySelectorAll(
-            '.quiz, .question, .exam, .topic, [class*="quiz"], [class*="question"], [class*="Question"], [class*="TiMu"], [role="dialog"]'
-          ))).filter(el => {
+          // 跨同源 iframe 检测可见习题（视频播放中严格排除讲稿/知识导引/讨论区误判）
+          const isDiscussionOrGuide = (el) => {
+            const cls = (typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')).toLowerCase();
+            if (/comment|discuss|guide|transcript|caption|subtitle|outline|catalog|sidebar|menu/.test(cls)) return true;
+            return false;
+          };
+          const inputs = docs.flatMap(d => Array.from(d.querySelectorAll('input[type="radio"], input[type="checkbox"]'))).filter(el => {
             if (!isVisible(el)) return false;
+            let p = el.parentElement;
+            while (p && p !== el.ownerDocument.body) {
+              if (isDiscussionOrGuide(p)) return false;
+              p = p.parentElement;
+            }
+            return true;
+          });
+          const videoPlaying = Boolean(videoInfo && videoInfo.found && !videoInfo.paused && !videoInfo.ended);
+          const quizContainers = docs.flatMap(d => Array.from(d.querySelectorAll(
+            '.quiz, .question, .exam, [class*="quiz"], [class*="Question"], [class*="TiMu"], [role="dialog"], [class*="modal"], [class*="popup"]'
+          ))).filter(el => {
+            if (!isVisible(el) || isDiscussionOrGuide(el)) return false;
+            const hasOptionInput = Boolean(el.querySelector('input[type="radio"], input[type="checkbox"]'));
+            if (videoPlaying && !hasOptionInput) {
+              // 视频正常播放中，只有带明确“提交/答题”按钮的弹窗才算中途弹窗题
+              const btnTxt = Array.from(el.querySelectorAll('button, [role="button"]')).map(b => (b.innerText || '').trim()).join(' ');
+              if (!/(提交|作答|确定|继续播放)/.test(btnTxt)) return false;
+            }
             const txt = (el.innerText || '').trim();
-            return txt.length >= 8 && (
-              el.querySelector('input[type="radio"], input[type="checkbox"]') ||
-              /[A-D][\.、\s]/.test(txt)
-            );
+            return txt.length >= 8 && (hasOptionInput || /[A-D][\.、]\s*\S/.test(txt));
           });
 
           let quiz = null;
@@ -440,11 +457,20 @@ class WebCDPBackend:
             quiz = { detected: false };
           }
 
+          // 检测页面是否仍有未完成进度（避免切集偶发失败时误报“全部刷完”）
+          let hasUnfinishedHint = false;
+          const bodyHeadText = (document.body && document.body.innerText ? document.body.innerText.slice(0, 1200) : '');
+          const pctMatch = bodyHeadText.match(/完成度[：:\s]*(\d+(?:\.\d+)?)%/);
+          if (pctMatch && Number(pctMatch[1]) < 99.9) {
+            hasUnfinishedHint = true;
+          }
+
           return {
             title: unitTitle || document.title || '',
             url: location.href || '',
             video: videoInfo,
             quiz: quiz,
+            has_unfinished_hint: hasUnfinishedHint,
           };
         })();
         """
@@ -520,6 +546,8 @@ class WebCDPBackend:
             '[class*="nextUnit"]',
             '[class*="next-leaf"]',
             '[class*="nextLeaf"]',
+            '[class*="next-btn"]',
+            '[class*="nextBtn"]',
             '.el-icon-arrow-right',
             'button[title*="下一"]',
             'span[title*="下一"]',
@@ -530,10 +558,35 @@ class WebCDPBackend:
             const nodes = Array.from(document.querySelectorAll(sel));
             for (const node of nodes) {{
               const rect = node.getBoundingClientRect();
-              // 避免点到左侧目录的折叠箭头：优先右侧主内容区（x > 260）
+              // 避免点到左侧目录的折叠箭头：优先右侧主内容区（x > 240）
               if (rect.left > 240 && rect.top < 260) {{
                 const target = node.closest('button, a, span, div') || node;
                 const r = tryClick(target, 'top_next_arrow:' + sel);
+                if (r) return r;
+              }}
+            }}
+          }}
+
+          // 策略 2.5：雨课堂顶部右侧紧邻“详情/完成度”的一对 < > 翻页图标按钮（取最右侧未禁用的按钮）
+          const topRightIcons = Array.from(document.querySelectorAll('button, span, i, svg, a')).filter(el => {{
+            if (!isVisible(el)) return false;
+            const rect = el.getBoundingClientRect();
+            if (rect.top < 40 || rect.top > 220 || rect.left < window.innerWidth * 0.72) return false;
+            if (rect.width > 48 || rect.height > 48 || rect.width < 10 || rect.height < 10) return false;
+            const txt = (el.innerText || '').trim();
+            return txt === '' || txt === '>' || txt === '›' || txt === '❯';
+          }});
+          if (topRightIcons.length >= 2) {{
+            // 按水平位置从左到右排序，找位于同一行（y 差 < 12px）的相邻成对按钮中的右侧那个
+            topRightIcons.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+            for (let i = topRightIcons.length - 1; i >= 1; i--) {{
+              const rightBtn = topRightIcons[i];
+              const leftBtn = topRightIcons[i - 1];
+              const r1 = leftBtn.getBoundingClientRect();
+              const r2 = rightBtn.getBoundingClientRect();
+              if (Math.abs(r1.top - r2.top) < 12 && (r2.left - r1.right) < 40) {{
+                const target = rightBtn.closest('button, a, span') || rightBtn;
+                const r = tryClick(target, 'top_right_pager_pair');
                 if (r) return r;
               }}
             }}
