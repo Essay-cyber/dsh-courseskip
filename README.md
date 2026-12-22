@@ -59,6 +59,16 @@ node install.mjs install
 node install.mjs uninstall
 ```
 
+### 一键更新插件
+
+直接双击插件目录下的 **`一键更新插件.bat`**，或在命令行运行：
+
+```powershell
+node update.mjs
+```
+
+脚本会自动从 GitHub 拉取最新代码、校验 DSH 链接并展示最新更新日志；更新完成后重启 DeepSeek Harness 即可生效。
+
 ### 方式二：在 DeepSeek Harness Profile 中直接引用 GitHub 仓库
 
 在 `~/.dsh/profiles/desktop/package.json` 的 `dependencies` 中添加：

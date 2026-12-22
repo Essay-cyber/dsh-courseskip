@@ -16,7 +16,9 @@
     "lib",
     "python",
     "install.mjs",
+    "update.mjs",
     "启动调试版Edge.bat",
+    "一键更新插件.bat",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -48,7 +50,8 @@
   "scripts": {
     "test": "node --test test/host.test.mjs",
     "install:dsh": "node install.mjs install",
-    "uninstall:dsh": "node install.mjs uninstall"
+    "uninstall:dsh": "node install.mjs uninstall",
+    "update": "node update.mjs"
   },
   "keywords": [
     "dsh",
