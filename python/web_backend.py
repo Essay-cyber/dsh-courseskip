@@ -654,11 +654,11 @@ class WebCDPBackend:
         selected_options: Optional[List[str]] = None,
         text_answer: str = "",
     ) -> Dict[str, Any]:
-        """在网页端自动勾选选项、填入文本并点击提交按钮。"""
+        """在网页端自动勾选选项（含单选/多选/判断题同义词）、填写单空或多空填空题，并在框架响应后点击提交。"""
         opts_json = json.dumps(selected_options or [], ensure_ascii=False)
         txt_json = json.dumps(text_answer or "", ensure_ascii=False)
         js = f"""
-        (() => {{
+        (async () => {{
           const targets = {opts_json};
           const textAnswer = {txt_json};
           const clickedOptions = [];
@@ -681,6 +681,18 @@ class WebCDPBackend:
             return r.width > 2 && r.height > 2;
           }};
 
+          const trueGroup = ['对', '正确', '√', '✓', 'true', 't', 'yes', '是'];
+          const falseGroup = ['错', '错误', '×', '✗', '✕', 'false', 'f', 'no', '否'];
+          const inGroup = (val, group) => {{
+            const low = String(val || '').trim().toLowerCase();
+            return group.some(g => low === g || low.startsWith(g + ' ') || low.endsWith(' ' + g));
+          }};
+          const sameJudgeMeaning = (want, nodeText) => {{
+            if (inGroup(want, trueGroup) && inGroup(nodeText, trueGroup)) return true;
+            if (inGroup(want, falseGroup) && inGroup(nodeText, falseGroup)) return true;
+            return false;
+          }};
+
           const rawOptionNodes = docs.flatMap(d => Array.from(d.querySelectorAll('label, li, .option, [class*="option"], [class*="Option"]'))).filter(isVisible);
           // 保留最内层具体选项节点，避免匹配到包裹所有选项的外层列表容器
           const optionNodes = rawOptionNodes.filter(el => !rawOptionNodes.some(other => other !== el && el.contains(other)));
@@ -694,7 +706,7 @@ class WebCDPBackend:
               if (!txt) continue;
               const hit = letterOnly
                 ? new RegExp('^' + letterOnly + '([\\.、:\\s）\\)]|$)').test(txt)
-                : txt.includes(w);
+                : (txt.includes(w) || sameJudgeMeaning(w, txt));
               if (hit) {{
                 const inp = node.querySelector('input[type="radio"], input[type="checkbox"]');
                 if (inp) {{
@@ -717,44 +729,70 @@ class WebCDPBackend:
             }}
           }}
 
+          let filledCount = 0;
           if (textAnswer) {{
             const isNonQuizInput = (el) => {{
               const ph = String(el.placeholder || el.getAttribute('aria-label') || '').trim();
               return /(搜索|查找|观点|评论|弹幕|讨论)/.test(ph);
             }};
-            const box = docs
+            const boxes = docs
               .flatMap(d => Array.from(d.querySelectorAll('textarea, input[type="text"], input:not([type])')))
-              .find(el => isVisible(el) && !el.disabled && !el.readOnly && !isNonQuizInput(el));
-            if (box) {{
+              .filter(el => isVisible(el) && !el.disabled && !el.readOnly && !isNonQuizInput(el));
+            const setControlledValue = (box, val) => {{
               const win = (box.ownerDocument && box.ownerDocument.defaultView) || window;
               const proto = box.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
               const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
               box.focus();
-              if (setter) setter.call(box, textAnswer);
-              else box.value = textAnswer;
+              if (setter) setter.call(box, val);
+              else box.value = val;
               box.dispatchEvent(new Event('input', {{ bubbles: true }}));
               box.dispatchEvent(new Event('change', {{ bubbles: true }}));
               box.dispatchEvent(new Event('blur', {{ bubbles: true }}));
+            }};
+            if (boxes.length === 1) {{
+              setControlledValue(boxes[0], textAnswer);
+              filledCount = 1;
+            }} else if (boxes.length > 1) {{
+              const parts = textAnswer.includes('||')
+                ? textAnswer.split('||').map(s => s.trim())
+                : textAnswer.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+              const vals = parts.length > 1 ? parts : [textAnswer];
+              for (let i = 0; i < Math.min(boxes.length, vals.length); i++) {{
+                setControlledValue(boxes[i], vals[i]);
+                filledCount++;
+              }}
             }}
           }}
 
-          const submitKeywords = ['提交', '确定', '确认', '交卷', '继续播放', 'Submit', 'OK'];
-          const btns = docs.flatMap(d => Array.from(d.querySelectorAll('button, input[type="submit"], a, [role="button"]'))).filter(isVisible);
+          // 等待 180ms 让 Vue/React 响应式解除提交按钮的 disabled 状态
+          await new Promise(r => setTimeout(r, 180));
+
+          const submitKeywords = ['提交', '确定', '确认', '交卷', '继续播放', '下一题', 'Submit', 'OK'];
+          const btns = docs.flatMap(d => Array.from(d.querySelectorAll('button, input[type="submit"], a, [role="button"]'))).filter(el => {{
+            if (!isVisible(el)) return false;
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const cls = typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '');
+            return !/disabled|is-disabled/i.test(cls);
+          }});
           let submitted = false;
+          let submitLabel = '';
           for (const btn of btns) {{
             const t = ((btn.innerText || btn.value || '') + ' ' + (btn.title || '')).trim();
             if (submitKeywords.some(k => t.includes(k))) {{
               btn.click();
               submitted = true;
+              submitLabel = t.slice(0, 30);
               break;
             }}
           }}
 
           return {{
-            ok: clickedOptions.length > 0 || Boolean(textAnswer) || submitted,
+            ok: clickedOptions.length > 0 || filledCount > 0 || submitted,
             clicked_options: clickedOptions,
+            filled_count: filledCount,
             submitted: submitted,
+            submit_label: submitLabel,
           }};
         }})();
         """
-        return self.evaluate(js) or {"ok": False, "clicked_options": [], "submitted": False}
+        return self.evaluate(js, await_promise=True) or {"ok": False, "clicked_options": [], "submitted": False}
