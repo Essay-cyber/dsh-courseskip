@@ -622,7 +622,16 @@ class CourseSkipEngine:
                 )
                 return
         else:
-            time.sleep(2.0)
+            if self._stop_flag.wait(timeout=2.0):
+                return
+            # 桌面端切集完成后自动截图推送 need_duration，让 DeepSeek 看到新视频画面并写入下一集时长
+            try:
+                shot_path = self._next_shot_path("desktop-next")
+                shot = self.desktop_backend.capture_screenshot(shot_path)
+                self.log("桌面端已切换下一集，已发送新画面给 DeepSeek 确认下一集时长...")
+                self._push_event("need_duration", {"screenshot_path": shot["path"]})
+            except Exception as e:
+                self.log(f"桌面端切集后截屏跳过：{e}")
 
     def _loop(self) -> None:
         need_duration_notified = False
