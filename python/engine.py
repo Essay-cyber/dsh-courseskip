@@ -629,6 +629,7 @@ class CourseSkipEngine:
         last_video_time: Optional[float] = None
         last_video_url: str = ""
         stagnant_ticks = 0
+        no_video_ticks = 0
         consecutive_errors = 0
 
         while not self._stop_flag.is_set():
@@ -640,6 +641,7 @@ class CourseSkipEngine:
 
             if st != "RUNNING":
                 stagnant_ticks = 0
+                no_video_ticks = 0
                 continue
 
             try:
@@ -682,8 +684,9 @@ class CourseSkipEngine:
                         )
                         continue
 
-                    # 2. 防卡死看门狗：检测播放进度是否停滞
+                    # 2. 防卡死看门狗：检测播放进度是否停滞，以及非视频页（如图文/作业入口页）防空转
                     if video.get("found") and not video.get("ended"):
+                        no_video_ticks = 0
                         cur_t = float(video.get("currentTime") or 0.0)
                         if last_video_time is not None and abs(cur_t - last_video_time) < 0.05:
                             stagnant_ticks += 1
@@ -698,8 +701,26 @@ class CourseSkipEngine:
                         else:
                             stagnant_ticks = 0
                         last_video_time = cur_t
+                    elif not video.get("found"):
+                        stagnant_ticks = 0
+                        no_video_ticks += 1
+                        if no_video_ticks >= 12 and not self.tracker.active:
+                            no_video_ticks = 0
+                            with self._lock:
+                                self.state = "WAITING_QUIZ"
+                            shot_path = self._next_shot_path("non-video")
+                            shot = self.web_backend.capture_screenshot(shot_path)
+                            with self._lock:
+                                self.pending_quiz = {
+                                    "summary": f"当前页面未检测到视频（{title}），可能是作业入口页或图文页，请看图决定答题或切下一集。",
+                                    "screenshot_path": shot["path"],
+                                }
+                            self.log("连续 12 秒未检测到视频元素，已截图推送给 DeepSeek 查看是否为作业/图文页...")
+                            self._push_event("quiz_detected", {"screenshot_path": shot["path"]})
+                            continue
                     else:
                         stagnant_ticks = 0
+                        no_video_ticks = 0
 
                     # 3. 若未记录当前视频时长，且页面检测到了视频时长，则记录并开始计时；
                     #    若已开始计时，实时用网页真实 <video> 剩余时长校准，防止网络缓冲卡顿导致挂钟提前归零误切集

@@ -567,27 +567,32 @@ class WebCDPBackend:
             }}
           }}
 
-          // 策略 2.5：雨课堂顶部右侧紧邻“详情/完成度”的一对 < > 翻页图标按钮（取最右侧未禁用的按钮）
-          const topRightIcons = Array.from(document.querySelectorAll('button, span, i, svg, a')).filter(el => {{
+          // 策略 2.5：雨课堂顶部右侧紧邻“详情/完成度”的一对 < > 翻页图标按钮（严格父子去重，绝不误点左箭头）
+          const rawIcons = Array.from(document.querySelectorAll('button, span, i, svg, a')).filter(el => {{
             if (!isVisible(el)) return false;
             const rect = el.getBoundingClientRect();
             if (rect.top < 40 || rect.top > 220 || rect.left < window.innerWidth * 0.72) return false;
             if (rect.width > 48 || rect.height > 48 || rect.width < 10 || rect.height < 10) return false;
             const txt = (el.innerText || '').trim();
-            return txt === '' || txt === '>' || txt === '›' || txt === '❯';
+            return txt === '' || txt === '>' || txt === '›' || txt === '❯' || txt === '<' || txt === '‹';
           }});
+          // 父子嵌套去重：只保留最外层图标容器，避免 <span><svg> 自配成对
+          const topRightIcons = rawIcons.filter(el => !rawIcons.some(other => other !== el && other.contains(el)));
           if (topRightIcons.length >= 2) {{
-            // 按水平位置从左到右排序，找位于同一行（y 差 < 12px）的相邻成对按钮中的右侧那个
             topRightIcons.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
             for (let i = topRightIcons.length - 1; i >= 1; i--) {{
               const rightBtn = topRightIcons[i];
               const leftBtn = topRightIcons[i - 1];
               const r1 = leftBtn.getBoundingClientRect();
               const r2 = rightBtn.getBoundingClientRect();
-              if (Math.abs(r1.top - r2.top) < 12 && (r2.left - r1.right) < 40) {{
+              // 必须水平相邻且不重叠
+              if (Math.abs(r1.top - r2.top) < 12 && r2.left >= r1.right - 2 && (r2.left - r1.right) < 48) {{
                 const target = rightBtn.closest('button, a, span') || rightBtn;
+                // 若最右侧的 > 按钮已禁用，直接停止本策略，绝不继续往左误点 < 按钮
+                if (isDisabled(target)) break;
                 const r = tryClick(target, 'top_right_pager_pair');
                 if (r) return r;
+                break;
               }}
             }}
           }}
