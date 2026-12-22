@@ -524,7 +524,8 @@ export function apply(ctx, config = {}) {
   }
 
   if (updateNotifier.hasPendingNotice()) {
-    console.log(`[dsh-courseskip] 检测到新版本 v${updateNotifier.currentVersion}，将在首次工具调用时向用户推送更新内容。`);
+    updateNotifier.showStartupPopup();
+    console.log(`[dsh-courseskip] 检测到新版本 v${updateNotifier.currentVersion}，已主动推送更新内容弹窗。`);
   }
   console.log(`[dsh-courseskip] 插件已加载 (v${updateNotifier.currentVersion})，已注册 ${tools.length} 个刷课工具。`);
 }
