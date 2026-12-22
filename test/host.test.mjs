@@ -144,23 +144,25 @@ test('Node <-> Python 守护进程端到端通信：状态、目标列表、控�
   }
 });
 
-test('版本升级后首次调用工具自动推送更新内容，且每个版本只推送一次', async () => {
+test('版本升级与跨多版本聚合推送更新内容，且每个版本只推送一次', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-cs-whatsnew-'));
   process.env.DSH_COURSESKIP_STATE = dir;
   try {
-    // 模拟用户之前停留在 1.0.0
+    // 模拟用户从 1.0.0 一次性跨越多个版本升级到 1.1.0（中间包含 1.0.1 与 1.1.0）
     writeFileSync(join(dir, 'last-seen-version.json'), JSON.stringify({ version: '1.0.0' }), 'utf8');
 
-    const notifier = createUpdateNotifier({ getStateDir: () => dir, currentVersion: '1.0.1' });
+    const notifier = createUpdateNotifier({ getStateDir: () => dir, currentVersion: '1.1.0' });
     assert.equal(notifier.hasPendingNotice(), true);
     const first = notifier.consumeNotice();
-    assert.ok(first && first.includes('v1.0.0 → v1.0.1'));
-    assert.ok(first.includes('桌面端高 DPI 精准适配'));
+    assert.ok(first && first.includes('v1.0.0 → v1.1.0'));
+    assert.ok(first.includes('【v1.1.0】'), '应包含 v1.1.0 更新节');
+    assert.ok(first.includes('【v1.0.1】'), '应包含中间跨越的 v1.0.1 更新节');
+    assert.ok(!first.includes('【v1.0.0】'), '不应重复包含旧版本 v1.0.0');
     // 第二次消费应为 null（绝不重复打扰）
     assert.equal(notifier.consumeNotice(), null);
 
-    // 模拟再次重启插件（同版本 1.0.1）：不再推送
-    const notifier2 = createUpdateNotifier({ getStateDir: () => dir, currentVersion: '1.0.1' });
+    // 模拟再次重启插件（同版本 1.1.0）：不再推送
+    const notifier2 = createUpdateNotifier({ getStateDir: () => dir, currentVersion: '1.1.0' });
     assert.equal(notifier2.hasPendingNotice(), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
