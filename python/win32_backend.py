@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Windows 原生桌面端最小化后台刷课引擎（Win32 ctypes + DPI 感知 + 子窗口穿透点击 + PrintWindow）。
+Windows 原生桌面端最小化后台刷课引擎（64 位安全 ctypes + DPI 感知 + 子窗口穿透 + 后台文本输入）。
 
 核心能力：
-1. 启动时自动声明 Per-Monitor-V2 High-DPI 感知，彻底消除 125%/150%/200% 缩放下的截屏裁剪与点击错位；
-2. 过滤系统幽灵窗口（Overlay/输入体验/DWM Cloaked 隐藏窗）并按主窗面积排序，避免绑错同名影子窗口；
-3. 最小化/遮挡状态下通过 `PrintWindow(PW_RENDERFULLCONTENT)` + `DWMWA_CLOAK` 无感离屏捕获画面；
-4. 后台点击自动递归穿透至目标坐标处的真实最深层子窗口（兼容 Electron/WebView2/Qt/原生 Win32），
-   并自动扣除标题栏与边框偏移；
-5. 后台按键自动填充完整硬件扫描码 `lParam`（`MapVirtualKeyW`），同时投递至顶层窗口与内部渲染子窗口。
+1. 显式声明全部 Win32 API 的 64 位 argtypes / restype，彻底杜绝 HWND/HDC/HBITMAP 截断与 lParam 溢出；
+2. 自动声明 Per-Monitor-V2 High-DPI 感知，确保 125%/150%/200% 缩放下截屏与坐标 1:1 对齐；
+3. 过滤系统幽灵窗口（Overlay/输入体验/DWM Cloaked）并按主窗面积排序，避免绑错影子窗口；
+4. 最小化后台捕获使用 WS_EX_LAYERED 透明隐形 + SW_SHOWNOACTIVATE 无感恢复 -> PrintWindow -> 完整还原；
+5. 后台点击自动穿透至最深层子窗口（兼容 Electron/WebView2/Qt/Win32），按键带完整扫描码，
+   并支持 WM_CHAR 后台输入中英文填空题文本。
 """
 from __future__ import annotations
 
@@ -22,8 +22,14 @@ user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 dwmapi = ctypes.windll.dwmapi
 
-# 声明进程为 Per-Monitor-V2 DPI 感知，确保 GetWindowRect 与 PrintWindow 像素 1:1 对齐
+# 显式定义 64 位安全类型
+LRESULT = ctypes.c_ssize_t
+LONG_PTR = ctypes.c_ssize_t
+
+# 声明进程为 Per-Monitor-V2 DPI 感知
 try:
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
     user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 except Exception:
     try:
@@ -31,12 +37,76 @@ except Exception:
     except Exception:
         pass
 
+# 显式声明全部用到的 Win32 API 签名（64 位安全，防止句柄截断与 lParam 溢出）
+user32.IsWindow.argtypes = [wt.HWND]
+user32.IsWindow.restype = wt.BOOL
+user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.IsWindowVisible.restype = wt.BOOL
+user32.IsIconic.argtypes = [wt.HWND]
+user32.IsIconic.restype = wt.BOOL
+user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.GetWindowRect.restype = wt.BOOL
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wt.BOOL
+user32.GetWindowDC.argtypes = [wt.HWND]
+user32.GetWindowDC.restype = wt.HDC
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
+user32.PrintWindow.restype = wt.BOOL
+user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+user32.ScreenToClient.restype = wt.BOOL
+user32.ChildWindowFromPointEx.argtypes = [wt.HWND, wt.POINT, wt.UINT]
+user32.ChildWindowFromPointEx.restype = wt.HWND
+user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.PostMessageW.restype = wt.BOOL
+user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
+user32.MapVirtualKeyW.restype = wt.UINT
+user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.COLORREF, wt.BYTE, wt.DWORD]
+user32.SetLayeredWindowAttributes.restype = wt.BOOL
+
+if hasattr(user32, "GetWindowLongPtrW"):
+    _GetWindowLongPtr = user32.GetWindowLongPtrW
+    _SetWindowLongPtr = user32.SetWindowLongPtrW
+else:
+    _GetWindowLongPtr = user32.GetWindowLongW
+    _SetWindowLongPtr = user32.SetWindowLongW
+_GetWindowLongPtr.argtypes = [wt.HWND, ctypes.c_int]
+_GetWindowLongPtr.restype = LONG_PTR
+_SetWindowLongPtr.argtypes = [wt.HWND, ctypes.c_int, LONG_PTR]
+_SetWindowLongPtr.restype = LONG_PTR
+
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wt.HBITMAP
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteObject.restype = wt.BOOL
+gdi32.DeleteDC.argtypes = [wt.HDC]
+gdi32.DeleteDC.restype = wt.BOOL
+gdi32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+gdi32.GetDIBits.restype = ctypes.c_int
+
+dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
 # Win32 常量
 PW_RENDERFULLCONTENT = 0x00000002
 SW_SHOWNOACTIVATE = 4
 SW_SHOWMINNOACTIVE = 7
-DWMWA_CLOAK = 13
 DWMWA_CLOAKED = 14
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+LWA_ALPHA = 0x00000002
 
 WM_ACTIVATE = 0x0006
 WA_ACTIVE = 1
@@ -46,6 +116,7 @@ WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
+WM_CHAR = 0x0102
 MK_LBUTTON = 0x0001
 
 CWP_SKIPINVISIBLE = 0x0001
@@ -128,6 +199,7 @@ class Win32DesktopBackend:
     def __init__(self) -> None:
         self.hwnd: int = 0
         self.window_title: str = ""
+        self._last_click_hwnd: int = 0
 
     @staticmethod
     def list_windows(keyword: str = "") -> List[Dict[str, Any]]:
@@ -139,7 +211,6 @@ class Win32DesktopBackend:
             if not user32.IsWindowVisible(hwnd):
                 return True
             minimized = bool(user32.IsIconic(hwnd))
-            # 过滤系统 DWM 隐身的 UWP 后台挂起窗口（但保留用户主动最小化的窗口）
             if not minimized and _is_dwm_cloaked(hwnd):
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
@@ -171,7 +242,6 @@ class Win32DesktopBackend:
             return True
 
         user32.EnumWindows(enum_cb, 0)
-        # 优先按窗口面积从大到小排序，确保同名多窗口时优先选中主界面窗口
         results.sort(key=lambda w: (w["width"] * w["height"], not w["minimized"]), reverse=True)
         return results
 
@@ -179,6 +249,7 @@ class Win32DesktopBackend:
         if hwnd and user32.IsWindow(int(hwnd)):
             self.hwnd = int(hwnd)
             self.window_title = self._get_title(self.hwnd)
+            self._last_click_hwnd = 0
             return {"hwnd": self.hwnd, "title": self.window_title, "minimized": bool(user32.IsIconic(self.hwnd))}
 
         wins = self.list_windows(title_keyword)
@@ -187,6 +258,7 @@ class Win32DesktopBackend:
         chosen = wins[0]
         self.hwnd = int(chosen["hwnd"])
         self.window_title = chosen["title"]
+        self._last_click_hwnd = 0
         return chosen
 
     @staticmethod
@@ -198,18 +270,11 @@ class Win32DesktopBackend:
         user32.GetWindowTextW(hwnd, buf, length + 1)
         return buf.value.strip()
 
-    @staticmethod
-    def _set_cloak(hwnd: int, cloak: bool) -> None:
-        val = ctypes.c_int(1 if cloak else 0)
-        try:
-            dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, ctypes.byref(val), ctypes.sizeof(val))
-        except Exception:
-            pass
-
     def _with_unminimized_silent(self, fn):
         """
-        如果目标窗口处于最小化状态，使用 DWMWA_CLOAK + SW_SHOWNOACTIVATE 无感恢复渲染，
-        执行回调后立即恢复最小化并取消隐身，全程不抢占用户前台焦点。
+        如果目标窗口处于最小化状态，临时添加 WS_EX_LAYERED 并设透明度为 0（合法跨进程隐形），
+        以 SW_SHOWNOACTIVATE 无感恢复渲染执行回调，结束后立即恢复最小化与原始样式，
+        全程不闪烁、不抢占用户前台焦点。
         """
         if not self.hwnd or not user32.IsWindow(self.hwnd):
             raise RuntimeError("目标桌面窗口已关闭或无效")
@@ -217,14 +282,25 @@ class Win32DesktopBackend:
         if not was_minimized:
             return fn(False)
 
-        self._set_cloak(self.hwnd, True)
+        orig_ex = _GetWindowLongPtr(self.hwnd, GWL_EXSTYLE)
+        added_layered = False
         try:
+            if not (orig_ex & WS_EX_LAYERED):
+                _SetWindowLongPtr(self.hwnd, GWL_EXSTYLE, orig_ex | WS_EX_LAYERED)
+                added_layered = True
+            # alpha=1（0.39% 透明度，肉眼不可见，但避免 alpha=0 被系统当作鼠标穿透透明层）
+            user32.SetLayeredWindowAttributes(self.hwnd, 0, 1, LWA_ALPHA)
             user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
             time.sleep(0.15)
             return fn(True)
         finally:
             user32.ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE)
-            self._set_cloak(self.hwnd, False)
+            try:
+                user32.SetLayeredWindowAttributes(self.hwnd, 0, 255, LWA_ALPHA)
+                if added_layered:
+                    _SetWindowLongPtr(self.hwnd, GWL_EXSTYLE, orig_ex)
+            except Exception:
+                pass
 
     def _find_render_children(self) -> List[int]:
         """查找内部渲染子窗口（如 Chromium/Electron/WebView2 的 Chrome_RenderWidgetHostHWND）。"""
@@ -273,7 +349,7 @@ class Win32DesktopBackend:
         return cur_hwnd, max(0, int(final_pt.x)), max(0, int(final_pt.y))
 
     def capture_screenshot(self, out_path: str) -> Dict[str, Any]:
-        """后台捕获原生桌面窗口画面（支持高 DPI、最小化与被遮挡状态）。"""
+        """后台捕获原生桌面窗口画面（支持 64 位高 DPI、最小化与被遮挡状态）。"""
         from PIL import Image
 
         def _do_capture(was_minimized: bool) -> Dict[str, Any]:
@@ -345,6 +421,7 @@ class Win32DesktopBackend:
 
         def _do_click(_was_min: bool) -> bool:
             target_hwnd, cx, cy = self._resolve_deepest_child_at_window_xy(x, y)
+            self._last_click_hwnd = target_hwnd
             lparam = ((int(cy) & 0xFFFF) << 16) | (int(cx) & 0xFFFF)
             user32.PostMessageW(target_hwnd, WM_ACTIVATE, WA_ACTIVE, 0)
             user32.PostMessageW(target_hwnd, WM_MOUSEMOVE, 0, lparam)
@@ -352,12 +429,33 @@ class Win32DesktopBackend:
             user32.PostMessageW(target_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
             time.sleep(0.05)
             user32.PostMessageW(target_hwnd, WM_LBUTTONUP, 0, lparam)
+            time.sleep(0.08)
             return True
 
         return self._with_unminimized_silent(_do_click)
 
+    def send_text(self, text: str) -> bool:
+        """向最近点击的输入框子窗口或主渲染子窗口后台逐字发送 Unicode 文本（支持中文填空题）。"""
+        if not text:
+            return True
+        if not self.hwnd or not user32.IsWindow(self.hwnd):
+            raise RuntimeError("目标桌面窗口无效")
+
+        def _do_text(_was_min: bool) -> bool:
+            target = self._last_click_hwnd if (self._last_click_hwnd and user32.IsWindow(self._last_click_hwnd)) else 0
+            if not target:
+                children = self._find_render_children()
+                target = children[0] if children else self.hwnd
+            user32.PostMessageW(target, WM_SETFOCUS, 0, 0)
+            for ch in str(text):
+                user32.PostMessageW(target, WM_CHAR, ord(ch), 0)
+                time.sleep(0.015)
+            return True
+
+        return self._with_unminimized_silent(_do_text)
+
     def send_key(self, key_name: str) -> bool:
-        """向目标窗口及其渲染子窗口发送带完整硬件扫描码的后台按键。"""
+        """向目标窗口及其渲染子窗口发送带完整硬件扫描码的后台按键（64 位安全无溢出）。"""
         if not self.hwnd or not user32.IsWindow(self.hwnd):
             raise RuntimeError("目标桌面窗口无效")
         vk = VK_MAP.get((key_name or "").strip().lower())

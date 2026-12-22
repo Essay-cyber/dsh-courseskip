@@ -422,6 +422,9 @@ class CourseSkipEngine:
                         if isinstance(pt, (list, tuple)) and len(pt) == 2:
                             self.desktop_backend.click_client_point(int(pt[0]), int(pt[1]))
                             time.sleep(0.15)
+                    if text_answer and hasattr(self.desktop_backend, "send_text"):
+                        self.desktop_backend.send_text(text_answer)
+                        time.sleep(0.1)
                     if isinstance(submit_point, (list, tuple)) and len(submit_point) == 2:
                         self.desktop_backend.click_client_point(int(submit_point[0]), int(submit_point[1]))
                 else:
@@ -622,16 +625,9 @@ class CourseSkipEngine:
                 )
                 return
         else:
+            # 桌面端切集后等待新视频加载，由 _loop() 统一检测 not has_timer 并发送唯一一次 need_duration 截图
             if self._stop_flag.wait(timeout=2.0):
                 return
-            # 桌面端切集完成后自动截图推送 need_duration，让 DeepSeek 看到新视频画面并写入下一集时长
-            try:
-                shot_path = self._next_shot_path("desktop-next")
-                shot = self.desktop_backend.capture_screenshot(shot_path)
-                self.log("桌面端已切换下一集，已发送新画面给 DeepSeek 确认下一集时长...")
-                self._push_event("need_duration", {"screenshot_path": shot["path"]})
-            except Exception as e:
-                self.log(f"桌面端切集后截屏跳过：{e}")
 
     def _loop(self) -> None:
         need_duration_notified = False
