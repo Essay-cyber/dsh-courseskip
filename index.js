@@ -11,6 +11,7 @@
  */
 import { admitImageAttachment } from './lib/attachments.js';
 import { CourseSkipBridge } from './lib/bridge.js';
+import { createUpdateNotifier } from './lib/whatsnew.js';
 
 export const name = 'dsh-courseskip';
 export const inject = ['tools'];
@@ -469,7 +470,22 @@ function buildTools(ctx, bridge) {
 
 export function apply(ctx, config = {}) {
   const bridge = new CourseSkipBridge({ config });
-  const tools = buildTools(ctx, bridge);
+  const updateNotifier = createUpdateNotifier();
+  const tools = buildTools(ctx, bridge).map((tool) => {
+    const origRender = tool.output.render;
+    return {
+      ...tool,
+      output: {
+        ...tool.output,
+        render: (args, value) => {
+          const blocks = origRender(args, value);
+          const notice = updateNotifier.consumeNotice();
+          if (!notice) return blocks;
+          return [{ type: 'text', text: notice }, ...blocks];
+        },
+      },
+    };
+  });
 
   for (const tool of tools) {
     try {
@@ -485,7 +501,10 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  console.log(`[dsh-courseskip] 插件已加载，已注册 ${tools.length} 个刷课工具。`);
+  if (updateNotifier.hasPendingNotice()) {
+    console.log(`[dsh-courseskip] 检测到新版本 v${updateNotifier.currentVersion}，将在首次工具调用时向用户推送更新内容。`);
+  }
+  console.log(`[dsh-courseskip] 插件已加载 (v${updateNotifier.currentVersion})，已注册 ${tools.length} 个刷课工具。`);
 }
 
 export const __internals = {

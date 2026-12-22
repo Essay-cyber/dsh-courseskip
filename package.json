@@ -18,6 +18,7 @@
     "install.mjs",
     "启动调试版Edge.bat",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {

@@ -9,6 +9,7 @@ import test from 'node:test';
 
 import { apply, name as pluginName } from '../index.js';
 import { admitImageAttachment } from '../lib/attachments.js';
+import { createUpdateNotifier } from '../lib/whatsnew.js';
 
 // 测试期间禁止弹出真实系统消息框与悬浮窗
 process.env.DSH_COURSESKIP_HEADLESS_ALERTS = '1';
@@ -133,5 +134,28 @@ test('Node <-> Python 守护进程端到端通信：状态、目标列表、控�
   } finally {
     await ctx.dispose();
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('版本升级后首次调用工具自动推送更新内容，且每个版本只推送一次', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cs-whatsnew-'));
+  process.env.DSH_COURSESKIP_STATE = dir;
+  try {
+    // 模拟用户之前停留在 1.0.0
+    writeFileSync(join(dir, 'last-seen-version.json'), JSON.stringify({ version: '1.0.0' }), 'utf8');
+
+    const notifier = createUpdateNotifier({ getStateDir: () => dir, currentVersion: '1.0.1' });
+    assert.equal(notifier.hasPendingNotice(), true);
+    const first = notifier.consumeNotice();
+    assert.ok(first && first.includes('v1.0.0 → v1.0.1'));
+    assert.ok(first.includes('桌面端高 DPI 精准适配'));
+    // 第二次消费应为 null（绝不重复打扰）
+    assert.equal(notifier.consumeNotice(), null);
+
+    // 模拟再次重启插件（同版本 1.0.1）：不再推送
+    const notifier2 = createUpdateNotifier({ getStateDir: () => dir, currentVersion: '1.0.1' });
+    assert.equal(notifier2.hasPendingNotice(), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
