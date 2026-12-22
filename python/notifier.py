@@ -1,0 +1,122 @@
+# -*- coding: utf-8 -*-
+"""
+Windows 置顶弹窗与自定义提示音效模块（零第三方依赖）。
+
+- 使用标准库 wave + math 生成两段 WAV 提示音：
+  1) alert_error.wav：异常/无法答题时的急促警示音；
+  2) alert_completed.wav：刷课完成时的轻快上升和弦音。
+- 通过 winsound 异步播放音效，并在独立后台线程弹出 Windows 置顶消息框，
+  不会阻塞刷课引擎和 DSH 工具调用。
+"""
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import struct
+import threading
+import wave
+from typing import List, Tuple
+
+try:
+    import winsound
+except ImportError:
+    winsound = None  # type: ignore
+
+MB_OK = 0x00000000
+MB_ICONWARNING = 0x00000030
+MB_ICONINFORMATION = 0x00000040
+MB_TOPMOST = 0x00040000
+MB_SETFOREGROUND = 0x00010000
+
+
+def _synthesize_wav(path: str, notes: List[Tuple[float, float]], sample_rate: int = 22050) -> str:
+    """将 (频率Hz, 时长秒) 序列合成为单声道 16-bit PCM WAV 文件。"""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    frames = bytearray()
+    for freq, duration in notes:
+        n_samples = int(sample_rate * duration)
+        fade = max(1, int(sample_rate * 0.015))
+        for i in range(n_samples):
+            if freq <= 0:
+                val = 0
+            else:
+                amp = 0.42
+                if i < fade:
+                    amp *= i / fade
+                elif i > n_samples - fade:
+                    amp *= (n_samples - i) / fade
+                sample = amp * math.sin(2.0 * math.pi * freq * (i / sample_rate))
+                val = int(max(-32767, min(32767, sample * 32767)))
+            frames.extend(struct.pack("<h", val))
+
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(frames))
+    return path
+
+
+class Notifier:
+    """支持异常警示与完成通知的弹窗+音效管理器。"""
+
+    def __init__(self, state_dir: str) -> None:
+        self.sound_dir = os.path.join(state_dir, "sounds")
+        os.makedirs(self.sound_dir, exist_ok=True)
+        self.error_wav = os.path.join(self.sound_dir, "alert_error.wav")
+        self.completed_wav = os.path.join(self.sound_dir, "alert_completed.wav")
+        self.history: List[dict] = []
+        self._ensure_sounds()
+
+    def _ensure_sounds(self) -> None:
+        if not os.path.exists(self.error_wav) or os.path.getsize(self.error_wav) < 100:
+            # 急促警示双音（A5 -> E5 -> A5 -> E5）
+            _synthesize_wav(
+                self.error_wav,
+                [(880.0, 0.14), (0.0, 0.05), (659.25, 0.14), (0.0, 0.06), (880.0, 0.18), (0.0, 0.05), (659.25, 0.22)],
+            )
+        if not os.path.exists(self.completed_wav) or os.path.getsize(self.completed_wav) < 100:
+            # 轻快完成和弦（C5 -> E5 -> G5 -> C6）
+            _synthesize_wav(
+                self.completed_wav,
+                [(523.25, 0.13), (659.25, 0.13), (783.99, 0.13), (1046.50, 0.32)],
+            )
+
+    def _is_headless(self) -> bool:
+        return os.environ.get("DSH_COURSESKIP_HEADLESS_ALERTS") == "1"
+
+    def play_sound(self, kind: str) -> None:
+        if self._is_headless() or winsound is None:
+            return
+        wav_path = self.completed_wav if kind == "completed" else self.error_wav
+        try:
+            if os.path.exists(wav_path):
+                winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            else:
+                winsound.MessageBeep(winsound.MB_ICONASTERISK if kind == "completed" else winsound.MB_ICONEXCLAMATION)
+        except Exception:
+            pass
+
+    def show_popup(self, title: str, message: str, kind: str = "error") -> None:
+        if self._is_headless():
+            return
+        flags = MB_OK | MB_TOPMOST | MB_SETFOREGROUND | (MB_ICONINFORMATION if kind == "completed" else MB_ICONWARNING)
+
+        def _popup_thread() -> None:
+            try:
+                ctypes.windll.user32.MessageBoxW(0, str(message), str(title), flags)
+            except Exception:
+                pass
+
+        threading.Thread(target=_popup_thread, name="courseskip-popup", daemon=True).start()
+
+    def notify_error(self, title: str, message: str) -> None:
+        self.history.append({"kind": "error", "title": title, "message": message})
+        self.play_sound("error")
+        self.show_popup(title, message, kind="error")
+
+    def notify_completed(self, title: str, message: str) -> None:
+        self.history.append({"kind": "completed", "title": title, "message": message})
+        self.play_sound("completed")
+        self.show_popup(title, message, kind="completed")

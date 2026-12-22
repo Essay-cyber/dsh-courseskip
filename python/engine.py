@@ -1,0 +1,725 @@
+# -*- coding: utf-8 -*-
+"""
+dsh-courseskip 核心刷课状态机与时长计时器。
+
+严格实现全部核心策略：
+1. DurationTracker：记录当前视频时长 -> 实时倒计时 -> 计时结束后延迟 1~2 秒 ->
+   显式删除上一个记录的时长 -> 切换下一个视频 -> 重复直到任务结束；
+2. 习题检测与画面直映：发现题目立即暂停计时并截取画面，通过事件队列推送给 DSH 宿主；
+3. 检查模式（Check Mode）：开启后强制 DeepSeek 经过 draft（初答）-> 二次复核 ->
+   verified（最终提交）两阶段闭环；
+4. 异常/无法答题与刷课完成自动触发置顶弹窗 + 提示音效。
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+from notifier import Notifier
+from web_backend import WebCDPBackend
+from win32_backend import Win32DesktopBackend
+
+
+@dataclass
+class DurationTracker:
+    """视频时长记录器：记录当前视频时长，倒计时结束后清除上一条记录。"""
+
+    active: bool = False
+    video_title: str = ""
+    recorded_duration_sec: Optional[float] = None
+    started_monotonic: Optional[float] = None
+    paused_remaining_sec: Optional[float] = None
+    cleared_count: int = 0
+    last_cleared_duration_sec: Optional[float] = None
+
+    def record(self, duration_sec: float, video_title: str = "") -> None:
+        self.active = True
+        self.video_title = video_title
+        self.recorded_duration_sec = max(1.0, float(duration_sec))
+        self.started_monotonic = time.monotonic()
+        self.paused_remaining_sec = None
+
+    def pause(self) -> None:
+        if not self.active or self.paused_remaining_sec is not None:
+            return
+        self.paused_remaining_sec = self.remaining_sec()
+
+    def resume(self) -> None:
+        if not self.active or self.paused_remaining_sec is None:
+            return
+        rem = max(0.0, self.paused_remaining_sec)
+        self.recorded_duration_sec = rem
+        self.started_monotonic = time.monotonic()
+        self.paused_remaining_sec = None
+
+    def remaining_sec(self) -> float:
+        if not self.active or self.recorded_duration_sec is None:
+            return 0.0
+        if self.paused_remaining_sec is not None:
+            return max(0.0, self.paused_remaining_sec)
+        elapsed = time.monotonic() - (self.started_monotonic or time.monotonic())
+        return max(0.0, self.recorded_duration_sec - elapsed)
+
+    def is_finished(self) -> bool:
+        return self.active and self.paused_remaining_sec is None and self.remaining_sec() <= 0.05
+
+    def clear_previous(self) -> Optional[float]:
+        """计时结束并延迟后，显式删除上一个记录的时长。"""
+        prev = self.recorded_duration_sec
+        self.active = False
+        self.recorded_duration_sec = None
+        self.started_monotonic = None
+        self.paused_remaining_sec = None
+        if prev is not None:
+            self.last_cleared_duration_sec = prev
+            self.cleared_count += 1
+        return prev
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "active": self.active,
+            "video_title": self.video_title,
+            "recorded_duration_sec": round(self.recorded_duration_sec, 2) if self.recorded_duration_sec is not None else None,
+            "remaining_sec": round(self.remaining_sec(), 2) if self.active else None,
+            "paused": self.paused_remaining_sec is not None,
+            "cleared_count": self.cleared_count,
+            "last_cleared_duration_sec": round(self.last_cleared_duration_sec, 2)
+            if self.last_cleared_duration_sec is not None
+            else None,
+        }
+
+
+class CourseSkipEngine:
+    """支持网页端与原生桌面端的自主刷课核心引擎。"""
+
+    def __init__(self, state_dir: str, default_config: Optional[Dict[str, Any]] = None) -> None:
+        self.state_dir = state_dir
+        self.shot_dir = os.path.join(state_dir, "frames")
+        os.makedirs(self.shot_dir, exist_ok=True)
+
+        cfg = default_config or {}
+        self.check_mode: bool = bool(cfg.get("checkMode", True))
+        self.post_video_delay_sec: float = float(cfg.get("postVideoDelaySec", 1.5))
+        self.enable_alerts: bool = bool(cfg.get("enableAlerts", True))
+        self.cdp_port: int = int(cfg.get("cdpPort", 9222))
+
+        self.notifier = Notifier(state_dir=state_dir)
+        self.web_backend = WebCDPBackend(cdp_port=self.cdp_port)
+        self.desktop_backend = Win32DesktopBackend()
+
+        self._lock = threading.RLock()
+        self._event_cond = threading.Condition(self._lock)
+        self._pending_events: Deque[Dict[str, Any]] = deque(maxlen=32)
+        self._logs: Deque[str] = deque(maxlen=200)
+
+        self.state: str = "IDLE"  # IDLE | RUNNING | PAUSED | WAITING_QUIZ | PAUSED_NEED_USER | COMPLETED | STOPPED
+        self.mode: str = ""  # "web" | "desktop"
+        self.target_label: str = ""
+        self.current_video_title: str = ""
+        self.max_videos: int = 0
+        self.next_button_selector: str = ""
+        self.next_button_point: Optional[Tuple[int, int]] = None
+        self.next_shortcut: str = "PageDown"
+
+        self.tracker = DurationTracker()
+        self.videos_completed: int = 0
+        self.quizzes_answered: int = 0
+        self.quizzes_corrected: int = 0
+        self.last_error: str = ""
+        self.pending_quiz: Optional[Dict[str, Any]] = None
+
+        self._stop_flag = threading.Event()
+        self._worker: Optional[threading.Thread] = None
+        self._shot_seq: int = 0
+
+    def log(self, message: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {message}"
+        with self._lock:
+            self._logs.append(line)
+
+    def get_logs(self, limit: int = 20) -> List[str]:
+        with self._lock:
+            return list(self._logs)[-max(1, int(limit)) :]
+
+    def _next_shot_path(self, prefix: str = "frame") -> str:
+        self._shot_seq += 1
+        self._prune_old_shots(keep=30)
+        return os.path.join(self.shot_dir, f"{prefix}-{int(time.time())}-{self._shot_seq}.png")
+
+    def _prune_old_shots(self, keep: int = 30) -> None:
+        try:
+            files = [
+                os.path.join(self.shot_dir, f)
+                for f in os.listdir(self.shot_dir)
+                if f.endswith(".png")
+            ]
+            if len(files) <= keep:
+                return
+            files.sort(key=lambda p: os.path.getmtime(p))
+            for old in files[: len(files) - keep]:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def _push_event(self, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
+        item = {"event": event_type, "timestamp": time.time()}
+        if payload:
+            item.update(payload)
+        with self._event_cond:
+            self._pending_events.append(item)
+            self._event_cond.notify_all()
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "state": self.state,
+                "mode": self.mode,
+                "target_label": self.target_label,
+                "current_video_title": self.current_video_title,
+                "check_mode": self.check_mode,
+                "post_video_delay_sec": self.post_video_delay_sec,
+                "enable_alerts": self.enable_alerts,
+                "videos_completed": self.videos_completed,
+                "quizzes_answered": self.quizzes_answered,
+                "quizzes_corrected": self.quizzes_corrected,
+                "last_error": self.last_error,
+                "duration_tracker": self.tracker.to_dict(),
+                "pending_quiz": self.pending_quiz,
+            }
+
+    def list_targets(self, cdp_port: Optional[int] = None, keyword: str = "") -> Dict[str, Any]:
+        port = int(cdp_port or self.cdp_port)
+        web_tabs = WebCDPBackend.list_tabs(port, keyword=keyword)
+        desktop_wins = Win32DesktopBackend.list_windows(keyword=keyword)
+        return {
+            "ok": True,
+            "cdp_port": port,
+            "web_targets": web_tabs,
+            "desktop_targets": desktop_wins,
+        }
+
+    def start(self, opts: Dict[str, Any]) -> Dict[str, Any]:
+        # 必须在获取 self._lock 之前停止旧工作线程，避免 worker.join() 与 _loop() 互锁
+        self.stop(silent=True)
+        with self._lock:
+            mode = str(opts.get("mode") or "web").strip().lower()
+            if mode not in ("web", "desktop"):
+                return {"ok": False, "error": f"不支持的模式: {mode}，请传 'web' 或 'desktop'"}
+
+            self.mode = mode
+            if "check_mode" in opts:
+                self.check_mode = bool(opts["check_mode"])
+            if "post_video_delay_sec" in opts and opts["post_video_delay_sec"] is not None:
+                self.post_video_delay_sec = max(0.2, min(10.0, float(opts["post_video_delay_sec"])))
+            if "enable_alerts" in opts:
+                self.enable_alerts = bool(opts["enable_alerts"])
+            if "cdp_port" in opts and opts["cdp_port"] is not None:
+                self.cdp_port = int(opts["cdp_port"])
+                self.web_backend.cdp_port = self.cdp_port
+
+            self.max_videos = max(0, int(opts.get("max_videos") or 0))
+            self.next_button_selector = str(opts.get("next_button_selector") or "")
+            pt = opts.get("next_button_point")
+            self.next_button_point = (int(pt[0]), int(pt[1])) if isinstance(pt, list) and len(pt) == 2 else None
+            self.next_shortcut = str(opts.get("next_shortcut") or "PageDown")
+
+            self.videos_completed = 0
+            self.quizzes_answered = 0
+            self.quizzes_corrected = 0
+            self.last_error = ""
+            self.pending_quiz = None
+            self.tracker = DurationTracker()
+            self._pending_events.clear()
+
+            # 绑定目标
+            try:
+                if mode == "web":
+                    tab = self.web_backend.connect(
+                        tab_id=str(opts.get("target_tab_id") or ""),
+                        title_keyword=str(opts.get("target_title") or ""),
+                    )
+                    self.target_label = f"{tab.get('title') or tab.get('url')} (CDP:{self.cdp_port})"
+                    self.current_video_title = tab.get("title") or ""
+                else:
+                    win = self.desktop_backend.attach(
+                        hwnd=int(opts.get("target_hwnd") or 0),
+                        title_keyword=str(opts.get("target_title") or ""),
+                    )
+                    self.target_label = f"{win['title']} (HWND:{win['hwnd']})"
+                    self.current_video_title = win["title"]
+            except Exception as e:
+                self.state = "IDLE"
+                self.last_error = str(e)
+                return {"ok": False, "error": str(e)}
+
+            init_dur = opts.get("initial_duration_sec")
+            if init_dur is not None and float(init_dur) > 0:
+                self.tracker.record(float(init_dur), self.current_video_title)
+                self.log(f"已记录初始视频时长：{float(init_dur):.1f}s")
+
+            self.state = "RUNNING"
+            self._stop_flag.clear()
+            self.log(f"启动刷课 [{self.mode}] -> {self.target_label} | 检查模式={'开' if self.check_mode else '关'}")
+
+            # 捕获首帧画面供 DeepSeek 了解当前界面
+            shot_path = None
+            try:
+                shot = self.capture_frame(reason="start")
+                shot_path = shot.get("screenshot_path")
+            except Exception as e:
+                self.log(f"首帧捕获跳过：{e}")
+
+            self._worker = threading.Thread(target=self._loop, name="courseskip-loop", daemon=True)
+            self._worker.start()
+
+            return {
+                "ok": True,
+                "status": self.status_snapshot(),
+                "screenshot_path": shot_path,
+            }
+
+    def stop(self, silent: bool = False) -> Dict[str, Any]:
+        self._stop_flag.set()
+        with self._event_cond:
+            self._event_cond.notify_all()
+        worker = self._worker
+        if worker and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=3.0)
+        self._worker = None
+        with self._lock:
+            self.tracker.clear_previous()
+            self.pending_quiz = None
+            if not silent:
+                self.state = "STOPPED"
+                self.log("刷课任务已手动停止。")
+            try:
+                self.web_backend.disconnect()
+            except Exception:
+                pass
+        with self._event_cond:
+            self._event_cond.notify_all()
+        return {"ok": True, "status": self.status_snapshot()}
+
+    def capture_frame(self, reason: str = "") -> Dict[str, Any]:
+        with self._lock:
+            mode = self.mode
+        out_path = self._next_shot_path("shot")
+        quiz_context = None
+        if mode == "web":
+            shot = self.web_backend.capture_screenshot(out_path)
+            try:
+                probed = self.web_backend.probe_state()
+                if probed.get("quiz", {}).get("detected"):
+                    quiz_context = probed["quiz"]
+            except Exception:
+                pass
+        elif mode == "desktop":
+            shot = self.desktop_backend.capture_screenshot(out_path)
+        else:
+            return {"ok": False, "error": "尚未绑定任何刷课目标，请先调用 courseskip_start"}
+
+        self.log(f"捕获画面成功（{reason or 'manual'}，{shot.get('width')}x{shot.get('height')}）")
+        return {
+            "ok": True,
+            "mode": mode,
+            "screenshot_path": shot["path"],
+            "width": shot.get("width", 0),
+            "height": shot.get("height", 0),
+            "was_minimized": shot.get("was_minimized", False),
+            "quiz_context": quiz_context,
+        }
+
+    def set_duration(self, duration_sec: float, video_title: str = "") -> Dict[str, Any]:
+        dur = float(duration_sec)
+        if dur <= 0:
+            return {"ok": False, "error": "视频时长必须大于 0 秒"}
+        with self._lock:
+            if video_title:
+                self.current_video_title = video_title
+            self.tracker.record(dur, self.current_video_title)
+            if self.state == "PAUSED_NEED_USER":
+                self.state = "RUNNING"
+            self.log(f"已记录当前视频时长：{dur:.1f}s（标题：{self.current_video_title or '未命名'}）")
+            return {"ok": True, "duration_sec": dur, "status": self.status_snapshot()}
+
+    def wait_event(self, timeout_sec: float = 25.0) -> Dict[str, Any]:
+        deadline = time.monotonic() + max(1.0, min(120.0, float(timeout_sec)))
+        with self._event_cond:
+            while not self._pending_events:
+                if self._stop_flag.is_set():
+                    return {"ok": True, "event": "stopped", "status": self.status_snapshot()}
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return {"ok": True, "event": "tick", "status": self.status_snapshot()}
+                self._event_cond.wait(timeout=min(1.0, rem))
+            ev = self._pending_events.popleft()
+            ev["ok"] = True
+            ev["status"] = self.status_snapshot()
+            return ev
+
+    def answer_quiz(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        处理 DeepSeek 提交的题目答案，完整执行检查模式（Check Mode）二阶段复核逻辑。
+        """
+        with self._lock:
+            if args.get("unanswerable"):
+                reason = str(args.get("unanswerable_reason") or "DeepSeek 判定该题目无法回答，需要人工处理")
+                self.state = "PAUSED_NEED_USER"
+                self.last_error = reason
+                self.tracker.pause()
+                self.log(f"遇到无法回答的题目，已触发弹窗与音效提醒：{reason}")
+                if self.enable_alerts:
+                    self.notifier.notify_error("dsh-courseskip 需要人工协助", f"遇到无法回答的问题：\n{reason}")
+                return {"ok": True, "unanswerable": True, "reason": reason, "status": self.status_snapshot()}
+
+            stage = str(args.get("stage") or "draft").strip().lower()
+            selected = list(args.get("selected_options") or [])
+            text_answer = str(args.get("text_answer") or "")
+            click_points = args.get("click_points") or []
+            submit_point = args.get("submit_point")
+            reasoning = str(args.get("reasoning") or "")
+            self_check_notes = str(args.get("self_check_notes") or "")
+            corrected = bool(args.get("corrected", False))
+
+            # 检查模式：首轮 draft 不提交，返回题目截图并要求 DeepSeek 自主二次复核
+            if self.check_mode and stage != "verified":
+                draft = {
+                    "selected_options": selected,
+                    "text_answer": text_answer,
+                    "click_points": click_points,
+                    "submit_point": submit_point,
+                    "reasoning": reasoning,
+                }
+                if self.pending_quiz is None:
+                    self.pending_quiz = {}
+                self.pending_quiz["draft_answer"] = draft
+                self.log(f"【检查模式】已暂存初答 {selected or text_answer}，等待 DeepSeek 自主复核...")
+                shot_path = self.pending_quiz.get("screenshot_path")
+                return {
+                    "ok": True,
+                    "needs_check": True,
+                    "draft_answer": draft,
+                    "screenshot_path": shot_path,
+                    "status": self.status_snapshot(),
+                }
+
+            # 正式执行作答与提交
+            try:
+                if self.mode == "web":
+                    submit_res = self.web_backend.submit_quiz_answer(selected_options=selected, text_answer=text_answer)
+                    if not submit_res.get("ok"):
+                        raise RuntimeError("网页端未匹配到可点击的选项或提交按钮")
+                elif self.mode == "desktop":
+                    for pt in click_points:
+                        if isinstance(pt, (list, tuple)) and len(pt) == 2:
+                            self.desktop_backend.click_client_point(int(pt[0]), int(pt[1]))
+                            time.sleep(0.15)
+                    if isinstance(submit_point, (list, tuple)) and len(submit_point) == 2:
+                        self.desktop_backend.click_client_point(int(submit_point[0]), int(submit_point[1]))
+                else:
+                    raise RuntimeError("当前未绑定刷课目标")
+            except Exception as e:
+                self._trigger_exception(f"自动答题提交失败：{e}")
+                return {"ok": False, "error": str(e)}
+
+            self.quizzes_answered += 1
+            if corrected:
+                self.quizzes_corrected += 1
+            self.log(
+                f"已完成答题并提交：{selected or text_answer}"
+                + (f"（检查模式已纠错：{self_check_notes}）" if corrected else (f"（复核通过：{self_check_notes}）" if self_check_notes else ""))
+            )
+            self.pending_quiz = None
+            self.state = "RUNNING"
+            self.tracker.resume()
+            return {
+                "ok": True,
+                "submitted_options": selected,
+                "corrected": corrected,
+                "status": self.status_snapshot(),
+            }
+
+    def control(self, action: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload = payload or {}
+        act = str(action or "").strip().lower()
+        with self._lock:
+            if act == "pause":
+                if self.state == "RUNNING":
+                    self.state = "PAUSED"
+                    self.tracker.pause()
+                    self.log("已暂停刷课与视频计时。")
+                return {"ok": True, "message": "已暂停", "status": self.status_snapshot()}
+
+            if act == "resume":
+                if self.state in ("PAUSED", "PAUSED_NEED_USER", "WAITING_QUIZ"):
+                    self.state = "RUNNING"
+                    self.pending_quiz = None
+                    self.tracker.resume()
+                    self.log("已恢复刷课与视频计时。")
+                return {"ok": True, "message": "已恢复", "status": self.status_snapshot()}
+
+            if act == "stop":
+                self.stop(silent=False)
+                return {"ok": True, "message": "已停止刷课", "status": self.status_snapshot()}
+
+            if act == "next_video":
+                prev = self.tracker.clear_previous()
+                self.log(f"手动切换下一节（已删除上一个时长记录：{prev}s）")
+                ok_next = self._switch_next_video()
+                if ok_next and self.state in ("STOPPED", "PAUSED", "COMPLETED"):
+                    self.log("提示：当前处于停止/暂停状态，仅执行了单次切集。")
+                return {
+                    "ok": ok_next,
+                    "message": "已切换到下一个视频" if ok_next else "未找到下一个视频",
+                    "status": self.status_snapshot(),
+                }
+
+            if act == "set_check_mode":
+                self.check_mode = bool(payload.get("value", not self.check_mode))
+                self.log(f"检查模式已{'开启' if self.check_mode else '关闭'}")
+                return {"ok": True, "message": f"检查模式={'开' if self.check_mode else '关'}", "status": self.status_snapshot()}
+
+            if act == "set_delay":
+                val = float(payload.get("delay_sec", 1.5))
+                self.post_video_delay_sec = max(0.2, min(10.0, val))
+                self.log(f"视频结束后切集延迟已调整为 {self.post_video_delay_sec:.1f} 秒")
+                return {"ok": True, "message": f"延迟已设为 {self.post_video_delay_sec:.1f}s", "status": self.status_snapshot()}
+
+            if act == "test_alert":
+                kind = str(payload.get("alert_kind") or "error")
+                if kind == "completed":
+                    self.notifier.notify_completed("dsh-courseskip 测试通知", "这是刷课完成弹窗与音效测试。")
+                else:
+                    self.notifier.notify_error("dsh-courseskip 测试警示", "这是异常/无法答题弹窗与警示音效测试。")
+                return {"ok": True, "message": f"已触发 {kind} 提醒测试", "status": self.status_snapshot()}
+
+            return {"ok": False, "error": f"未知控制指令: {act}"}
+
+    def _trigger_exception(self, message: str) -> None:
+        with self._lock:
+            self.state = "PAUSED_NEED_USER"
+            self.last_error = message
+            self.tracker.pause()
+            self.log(f"异常暂停：{message}")
+        if self.enable_alerts:
+            self.notifier.notify_error("dsh-courseskip 刷课异常", message)
+        self._push_event("exception", {"message": message})
+
+    def _trigger_completed(self) -> None:
+        with self._lock:
+            self.state = "COMPLETED"
+            self.tracker.clear_previous()
+            summary = (
+                f"全部课程视频已刷完！\n"
+                f"共观看视频：{self.videos_completed} 个\n"
+                f"共自动答题：{self.quizzes_answered} 题（检查模式纠错 {self.quizzes_corrected} 次）"
+            )
+            self.log(summary.replace("\n", " | "))
+        if self.enable_alerts:
+            self.notifier.notify_completed("dsh-courseskip 刷课完成", summary)
+        self._push_event("completed", {"message": summary})
+
+    def _switch_next_video(self) -> bool:
+        try:
+            if self.mode == "web":
+                res = self.web_backend.click_next_video(self.next_button_selector)
+                return bool(res.get("clicked"))
+            if self.mode == "desktop":
+                res = self.desktop_backend.next_video(self.next_button_point, self.next_shortcut)
+                return bool(res.get("clicked"))
+            return False
+        except Exception as e:
+            self.log(f"切换下一个视频失败：{e}")
+            return False
+
+    def _current_web_identity(self) -> Tuple[str, str, str]:
+        try:
+            probed = self.web_backend.probe_state() or {}
+            video = probed.get("video") or {}
+            return (
+                str(probed.get("url") or ""),
+                str(video.get("src") or ""),
+                str(probed.get("title") or ""),
+            )
+        except Exception:
+            return ("", "", "")
+
+    def _handle_video_finished(self) -> None:
+        """
+        核心策略 1：计时结束后延迟 1~2 秒 -> 删除上一个记录的时长 -> 切换下一个视频。
+        带切集结果校验：防止切集按钮点空时对同一已播完视频反复计数。
+        """
+        delay = self.post_video_delay_sec
+        self.log(f"当前视频计时结束，等待 {delay:.1f} 秒后清除时长记录并切换下一集...")
+        if self._stop_flag.wait(timeout=delay):
+            return
+
+        before_id = self._current_web_identity() if self.mode == "web" else ("", "", "")
+
+        with self._lock:
+            prev_dur = self.tracker.clear_previous()
+            self.videos_completed += 1
+            self.log(f"已删除上一个视频时长记录（{prev_dur}s），累计完成 {self.videos_completed} 个视频。")
+            if self.max_videos > 0 and self.videos_completed >= self.max_videos:
+                self._trigger_completed()
+                return
+
+        switched = self._switch_next_video()
+        if not switched:
+            self._trigger_completed()
+            return
+
+        self.log("已触发切换下一个视频，等待新视频加载并校验页面切换...")
+        if self.mode == "web":
+            # 最多等待 4 秒确认 URL / 视频源 / 标题发生变化
+            changed = False
+            for _ in range(8):
+                if self._stop_flag.is_set():
+                    return
+                time.sleep(0.5)
+                after_id = self._current_web_identity()
+                if after_id != before_id:
+                    changed = True
+                    break
+            if not changed:
+                # 回滚本次未实际切走的虚增计数，并提醒用户
+                with self._lock:
+                    self.videos_completed = max(0, self.videos_completed - 1)
+                self._trigger_exception(
+                    "点击下一集后页面未发生切换（可能已是最后一节或需要自定义下一集选择器），已暂停以防重复计数。"
+                )
+                return
+        else:
+            time.sleep(2.0)
+
+    def _loop(self) -> None:
+        need_duration_notified = False
+        last_video_time: Optional[float] = None
+        last_video_url: str = ""
+        stagnant_ticks = 0
+        consecutive_errors = 0
+
+        while not self._stop_flag.is_set():
+            if self._stop_flag.wait(timeout=1.0):
+                break
+            with self._lock:
+                st = self.state
+                mode = self.mode
+
+            if st != "RUNNING":
+                stagnant_ticks = 0
+                continue
+
+            try:
+                if mode == "web":
+                    probed = self.web_backend.probe_state()
+                    consecutive_errors = 0
+                    title = probed.get("title") or self.current_video_title
+                    page_url = str(probed.get("url") or "")
+                    quiz = probed.get("quiz") or {}
+                    video = probed.get("video") or {}
+
+                    # 0. 如果切到了新页面/新 URL，重置防卡死计数与旧视频记录
+                    if page_url and last_video_url and page_url != last_video_url:
+                        last_video_time = None
+                        stagnant_ticks = 0
+                        with self._lock:
+                            if self.tracker.active:
+                                self.tracker.clear_previous()
+                    if page_url:
+                        last_video_url = page_url
+
+                    # 1. 优先检查是否弹出习题
+                    if quiz.get("detected"):
+                        stagnant_ticks = 0
+                        with self._lock:
+                            self.state = "WAITING_QUIZ"
+                            self.tracker.pause()
+                        shot_path = self._next_shot_path("quiz")
+                        shot = self.web_backend.capture_screenshot(shot_path)
+                        with self._lock:
+                            self.pending_quiz = {
+                                "summary": quiz.get("text_preview", "")[:160],
+                                "screenshot_path": shot["path"],
+                                "quiz_context": quiz,
+                            }
+                        self.log("检测到网页习题，已截取画面映射给 DeepSeek 等待作答...")
+                        self._push_event(
+                            "quiz_detected",
+                            {"screenshot_path": shot["path"], "quiz_context": quiz},
+                        )
+                        continue
+
+                    # 2. 防卡死看门狗：检测播放进度是否停滞
+                    if video.get("found") and not video.get("ended"):
+                        cur_t = float(video.get("currentTime") or 0.0)
+                        if last_video_time is not None and abs(cur_t - last_video_time) < 0.05:
+                            stagnant_ticks += 1
+                            if stagnant_ticks in (6, 12, 18):
+                                self.log(f"检测到视频播放停滞（{stagnant_ticks}s），自动尝试唤醒播放...")
+                                if hasattr(self.web_backend, "ensure_playing"):
+                                    self.web_backend.ensure_playing()
+                            elif stagnant_ticks >= 30:
+                                stagnant_ticks = 0
+                                self._trigger_exception("视频连续 30 秒停滞未推进，可能遇到暂停弹窗或网络缓冲卡死，请检查页面。")
+                                continue
+                        else:
+                            stagnant_ticks = 0
+                        last_video_time = cur_t
+                    else:
+                        stagnant_ticks = 0
+
+                    # 3. 若未记录当前视频时长，且页面检测到了视频时长，则记录并开始计时
+                    with self._lock:
+                        self.current_video_title = title
+                        if not self.tracker.active and video.get("found") and float(video.get("duration") or 0) > 0:
+                            rem = float(video.get("remaining") or 0)
+                            if rem <= 1.2 or video.get("ended"):
+                                # 视频已看完，直接进入结束切集流程
+                                self.tracker.record(0.1, title)
+                                self.log(f"检测到当前视频已播放完成（{title}），准备切下一集...")
+                            else:
+                                self.tracker.record(max(1.0, rem), title)
+                                self.log(f"已自动记录网页视频时长：{rem:.1f}s（总长 {float(video['duration']):.1f}s）")
+                        finished = self.tracker.is_finished() or (video.get("found") and bool(video.get("ended")))
+
+                    if finished:
+                        last_video_time = None
+                        stagnant_ticks = 0
+                        self._handle_video_finished()
+
+                elif mode == "desktop":
+                    consecutive_errors = 0
+                    with self._lock:
+                        has_timer = self.tracker.active
+                        finished = self.tracker.is_finished()
+
+                    if not has_timer:
+                        if not need_duration_notified:
+                            need_duration_notified = True
+                            shot_path = self._next_shot_path("desktop-duration")
+                            shot = self.desktop_backend.capture_screenshot(shot_path)
+                            self.log("桌面端等待确认当前视频时长，已发送后台截图给 DeepSeek...")
+                            self._push_event("need_duration", {"screenshot_path": shot["path"]})
+                        continue
+
+                    need_duration_notified = False
+                    if finished:
+                        self._handle_video_finished()
+
+            except Exception as e:
+                consecutive_errors += 1
+                if consecutive_errors < 3:
+                    self.log(f"刷课轮询短暂异常（第 {consecutive_errors}/3 次，自动重试）：{e}")
+                    time.sleep(1.5)
+                    continue
+                consecutive_errors = 0
+                self._trigger_exception(f"刷课循环连续异常：{e}")

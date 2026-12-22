@@ -1,0 +1,69 @@
+{
+  "name": "dsh-courseskip",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness 智能刷课插件：支持网页端与原生桌面端最小化后台刷课、视频时长计时与自动切集、题目画面直映 DeepSeek 自主做题、检查模式二次复核、桌面调试悬浮窗及弹窗音效提醒。",
+  "author": "Essay-cyber",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "lib",
+    "python",
+    "install.mjs",
+    "启动调试版Edge.bat",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0",
+    "dsh": ">=0.2.1-rc.2 <0.3.0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "win32"
+      ],
+      "listedByDefault": true
+    },
+    "compatibility": {
+      "dsh": ">=0.2.1-rc.2 <0.3.0",
+      "node": ">=20",
+      "systems": [
+        "win32"
+      ],
+      "profiles": [
+        "desktop"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/host.test.mjs",
+    "install:dsh": "node install.mjs install",
+    "uninstall:dsh": "node install.mjs uninstall"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "courseskip",
+    "automation",
+    "windows"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Essay-cyber/dsh-courseskip.git"
+  },
+  "homepage": "https://github.com/Essay-cyber/dsh-courseskip#readme",
+  "bugs": {
+    "url": "https://github.com/Essay-cyber/dsh-courseskip/issues"
+  },
+  "license": "MIT"
+}
