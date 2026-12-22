@@ -51,7 +51,8 @@
     "test": "node --test test/host.test.mjs",
     "install:dsh": "node install.mjs install",
     "uninstall:dsh": "node install.mjs uninstall",
-    "update": "node update.mjs"
+    "update": "node update.mjs",
+    "release": "node release.mjs"
   },
   "keywords": [
     "dsh",
