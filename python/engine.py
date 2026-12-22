@@ -418,15 +418,29 @@ class CourseSkipEngine:
                     if not submit_res.get("ok"):
                         raise RuntimeError("网页端未匹配到可点击的选项或提交按钮")
                 elif self.mode == "desktop":
-                    for pt in click_points:
-                        if isinstance(pt, (list, tuple)) and len(pt) == 2:
-                            self.desktop_backend.click_client_point(int(pt[0]), int(pt[1]))
-                            time.sleep(0.15)
+                    valid_points = [
+                        (int(pt[0]), int(pt[1]))
+                        for pt in click_points
+                        if isinstance(pt, (list, tuple)) and len(pt) == 2
+                    ]
+                    valid_submit = (
+                        (int(submit_point[0]), int(submit_point[1]))
+                        if isinstance(submit_point, (list, tuple)) and len(submit_point) == 2
+                        else None
+                    )
+                    if not valid_points and not text_answer and valid_submit is None:
+                        return {
+                            "ok": False,
+                            "error": "桌面端答题必须提供至少一项有效操作（click_points 选项坐标、text_answer 文本或 submit_point 提交按钮坐标），请根据截图坐标重新提交。",
+                        }
+                    for cx, cy in valid_points:
+                        self.desktop_backend.click_client_point(cx, cy)
+                        time.sleep(0.15)
                     if text_answer and hasattr(self.desktop_backend, "send_text"):
                         self.desktop_backend.send_text(text_answer)
                         time.sleep(0.1)
-                    if isinstance(submit_point, (list, tuple)) and len(submit_point) == 2:
-                        self.desktop_backend.click_client_point(int(submit_point[0]), int(submit_point[1]))
+                    if valid_submit is not None:
+                        self.desktop_backend.click_client_point(valid_submit[0], valid_submit[1])
                 else:
                     raise RuntimeError("当前未绑定刷课目标")
             except Exception as e:
@@ -441,6 +455,8 @@ class CourseSkipEngine:
                 + (f"（检查模式已纠错：{self_check_notes}）" if corrected else (f"（复核通过：{self_check_notes}）" if self_check_notes else ""))
             )
             self.pending_quiz = None
+            # 给页面留出 1.2 秒动画/关闭弹窗时间，避免刚提交完又把同一题检测一遍
+            time.sleep(1.2)
             self.state = "RUNNING"
             self.tracker.resume()
             return {
@@ -635,6 +651,8 @@ class CourseSkipEngine:
         last_video_url: str = ""
         stagnant_ticks = 0
         no_video_ticks = 0
+        desktop_probe_ticks = 0
+        desktop_last_thumb: Optional[bytes] = None
         consecutive_errors = 0
 
         while not self._stop_flag.is_set():
@@ -761,6 +779,8 @@ class CourseSkipEngine:
                         finished = self.tracker.is_finished()
 
                     if not has_timer:
+                        desktop_probe_ticks = 0
+                        desktop_last_thumb = None
                         if not need_duration_notified:
                             need_duration_notified = True
                             shot_path = self._next_shot_path("desktop-duration")
@@ -771,7 +791,40 @@ class CourseSkipEngine:
 
                     need_duration_notified = False
                     if finished:
+                        desktop_probe_ticks = 0
+                        desktop_last_thumb = None
                         self._handle_video_finished()
+                        continue
+
+                    # 桌面端播放中每 25 秒后台巡检一次画面突变（检测随堂弹窗题）
+                    desktop_probe_ticks += 1
+                    if desktop_probe_ticks >= 25:
+                        desktop_probe_ticks = 0
+                        try:
+                            from PIL import Image
+
+                            probe_path = self._next_shot_path("desktop-probe")
+                            shot = self.desktop_backend.capture_screenshot(probe_path)
+                            with Image.open(shot["path"]) as im:
+                                thumb = im.convert("L").resize((32, 18)).tobytes()
+                            if desktop_last_thumb is not None and len(thumb) == len(desktop_last_thumb):
+                                diff = sum(abs(a - b) for a, b in zip(thumb, desktop_last_thumb)) / (len(thumb) * 255.0)
+                                # 画面整体亮度/结构发生显著突变（> 28%），大概率弹出随堂测验或遮罩弹窗
+                                if diff > 0.28:
+                                    desktop_last_thumb = thumb
+                                    with self._lock:
+                                        self.state = "WAITING_QUIZ"
+                                        self.tracker.pause()
+                                        self.pending_quiz = {
+                                            "summary": f"桌面端画面发生显著突变（变化率 {diff * 100:.0f}%），疑似弹出随堂习题，请看图确认作答或调用 resume 继续。",
+                                            "screenshot_path": shot["path"],
+                                        }
+                                    self.log(f"桌面端巡检检测到画面突变（{diff * 100:.0f}%），已暂停计时并截屏推送给 DeepSeek...")
+                                    self._push_event("quiz_detected", {"screenshot_path": shot["path"]})
+                                    continue
+                            desktop_last_thumb = thumb
+                        except Exception:
+                            pass
 
             except Exception as e:
                 consecutive_errors += 1

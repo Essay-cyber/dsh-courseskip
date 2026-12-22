@@ -174,6 +174,16 @@ class TestCourseSkipEngine(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 2.5)
 
+    def test_desktop_answer_quiz_rejects_missing_coordinates(self) -> None:
+        self.engine.mode = "desktop"
+        self.engine.state = "WAITING_QUIZ"
+        self.engine.check_mode = False
+        res = self.engine.answer_quiz({"stage": "verified", "selected_options": ["A"]})
+        self.assertFalse(res["ok"])
+        self.assertIn("click_points", res["error"])
+        self.assertEqual(self.engine.quizzes_answered, 0)
+        self.assertEqual(self.engine.state, "WAITING_QUIZ")
+
 
 if __name__ == "__main__":
     unittest.main()

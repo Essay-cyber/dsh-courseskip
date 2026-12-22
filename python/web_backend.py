@@ -681,7 +681,9 @@ class WebCDPBackend:
             return r.width > 2 && r.height > 2;
           }};
 
-          const optionNodes = docs.flatMap(d => Array.from(d.querySelectorAll('label, li, .option, [class*="option"], [class*="Option"]'))).filter(isVisible);
+          const rawOptionNodes = docs.flatMap(d => Array.from(d.querySelectorAll('label, li, .option, [class*="option"], [class*="Option"]'))).filter(isVisible);
+          // 保留最内层具体选项节点，避免匹配到包裹所有选项的外层列表容器
+          const optionNodes = rawOptionNodes.filter(el => !rawOptionNodes.some(other => other !== el && el.contains(other)));
           for (const want of targets) {{
             const w = String(want || '').trim();
             if (!w) continue;
@@ -695,8 +697,11 @@ class WebCDPBackend:
                 : txt.includes(w);
               if (hit) {{
                 const inp = node.querySelector('input[type="radio"], input[type="checkbox"]');
-                if (inp) inp.click();
-                else node.click();
+                if (inp) {{
+                  if (!inp.checked) inp.click();
+                }} else {{
+                  node.click();
+                }}
                 clickedOptions.push(w);
                 matched = true;
                 break;
@@ -706,19 +711,30 @@ class WebCDPBackend:
               const idx = letterOnly.charCodeAt(0) - 65;
               const inputs = docs.flatMap(d => Array.from(d.querySelectorAll('input[type="radio"], input[type="checkbox"]'))).filter(isVisible);
               if (inputs[idx]) {{
-                inputs[idx].click();
+                if (!inputs[idx].checked) inputs[idx].click();
                 clickedOptions.push(w);
               }}
             }}
           }}
 
           if (textAnswer) {{
-            const box = docs.flatMap(d => Array.from(d.querySelectorAll('textarea, input[type="text"]'))).find(isVisible);
+            const isNonQuizInput = (el) => {{
+              const ph = String(el.placeholder || el.getAttribute('aria-label') || '').trim();
+              return /(搜索|查找|观点|评论|弹幕|讨论)/.test(ph);
+            }};
+            const box = docs
+              .flatMap(d => Array.from(d.querySelectorAll('textarea, input[type="text"], input:not([type])')))
+              .find(el => isVisible(el) && !el.disabled && !el.readOnly && !isNonQuizInput(el));
             if (box) {{
+              const win = (box.ownerDocument && box.ownerDocument.defaultView) || window;
+              const proto = box.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
               box.focus();
-              box.value = textAnswer;
+              if (setter) setter.call(box, textAnswer);
+              else box.value = textAnswer;
               box.dispatchEvent(new Event('input', {{ bubbles: true }}));
               box.dispatchEvent(new Event('change', {{ bubbles: true }}));
+              box.dispatchEvent(new Event('blur', {{ bubbles: true }}));
             }}
           }}
 
