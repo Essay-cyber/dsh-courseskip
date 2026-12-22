@@ -490,15 +490,23 @@ class Win32DesktopBackend:
         """
         if not self.hwnd or not user32.IsWindow(self.hwnd):
             raise RuntimeError("尚未绑定有效的原生桌面窗口")
+        if user32.IsIconic(self.hwnd):
+            raise RuntimeError("目标窗口当前处于最小化状态，请先还原窗口后再拾取下一集按钮坐标")
         time.sleep(max(0.5, min(10.0, float(delay_sec))))
+        if user32.IsIconic(self.hwnd):
+            raise RuntimeError("拾取期间目标窗口被最小化，请保持窗口可见后重试")
         pt = wt.POINT()
         if not user32.GetCursorPos(ctypes.byref(pt)):
             raise RuntimeError("读取鼠标坐标失败")
         win_rect = wt.RECT()
         user32.GetWindowRect(self.hwnd, ctypes.byref(win_rect))
+        width = max(1, win_rect.right - win_rect.left)
+        height = max(1, win_rect.bottom - win_rect.top)
         rel_x = int(pt.x - win_rect.left)
         rel_y = int(pt.y - win_rect.top)
-        return max(0, rel_x), max(0, rel_y)
+        if not (0 <= rel_x <= width and 0 <= rel_y <= height):
+            raise RuntimeError(f"鼠标当前位置不在目标窗口范围内（相对坐标 {rel_x}, {rel_y}），请将鼠标移到目标窗口的按钮上重试")
+        return rel_x, rel_y
 
     def next_video(
         self,

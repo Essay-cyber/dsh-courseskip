@@ -378,6 +378,11 @@ class CourseSkipEngine:
             self.pending_quiz = None
             if not silent:
                 self.state = "STOPPED"
+                if (self.videos_completed > 0 or self.quizzes_answered > 0) and not self.last_report_path:
+                    rp = self.report_writer.write_markdown(status_label="手动停止")
+                    if rp:
+                        self.last_report_path = rp
+                        self.log(f"已自动导出刷课复盘报告：{rp}")
                 self.log("刷课任务已手动停止。")
             try:
                 self.web_backend.disconnect()

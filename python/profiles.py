@@ -133,8 +133,12 @@ class ReportWriter:
     def write_markdown(self, status_label: str = "已完成") -> Optional[str]:
         if not self.videos and not self.quizzes:
             return None
-        fname = f"report-{time.strftime('%Y%m%d-%H%M%S')}.md"
-        out_path = os.path.join(self.report_dir, fname)
+        base_name = f"report-{time.strftime('%Y%m%d-%H%M%S')}"
+        out_path = os.path.join(self.report_dir, f"{base_name}.md")
+        seq = 1
+        while os.path.exists(out_path):
+            out_path = os.path.join(self.report_dir, f"{base_name}-{seq}.md")
+            seq += 1
 
         total_sec = sum(float(v.get("duration_sec") or 0) for v in self.videos)
         corrected_cnt = sum(1 for q in self.quizzes if q.get("corrected"))

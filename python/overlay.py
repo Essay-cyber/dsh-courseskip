@@ -470,7 +470,8 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
     stats_var = tk.StringVar(value="已看：0 节 | 已答：0 题 | 纠错：0 次")
     toast_var = tk.StringVar(value="")
 
-    tk.Label(body, textvariable=video_var, bg=bg, fg=fg, anchor="w", justify="left", wraplength=340).pack(fill="x", pady=(0, 3))
+    video_lbl = tk.Label(body, textvariable=video_var, bg=bg, fg=fg, anchor="w", justify="left", wraplength=340)
+    video_lbl.pack(fill="x", pady=(0, 3))
     tk.Label(body, textvariable=timer_var, bg=bg, fg="#A3D5FF", anchor="w").pack(fill="x", pady=(0, 4))
 
     style = ttk.Style()
@@ -659,9 +660,13 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
             if st.get("needs_manual_action"):
                 warn_var.set(f"需要人工处理：{st.get('last_error') or '请处理后点击继续'}")
                 if not manual_frame.winfo_ismapped():
-                    manual_frame.pack(fill="x", pady=(0, 6), before=body.winfo_children()[1])
+                    manual_frame.pack(fill="x", pady=(0, 6), before=video_lbl)
+                    if not state_holder["collapsed"]:
+                        root.geometry(f"{win_w}x{expanded_h + 70}")
             elif manual_frame.winfo_ismapped():
                 manual_frame.pack_forget()
+                if not state_holder["collapsed"]:
+                    root.geometry(f"{win_w}x{expanded_h}")
 
             video_var.set(f"当前视频：{st.get('current_video_title') or '未识别'}")
             rec = dur.get("recorded_duration_sec")
