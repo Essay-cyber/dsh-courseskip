@@ -11,6 +11,7 @@ import wave
 
 os.environ["DSH_COURSESKIP_HEADLESS_ALERTS"] = "1"
 os.environ["DSH_COURSESKIP_NO_OVERLAY"] = "1"
+os.environ["DSH_COURSESKIP_NO_UPDATE_CHECK"] = "1"
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PYTHON_DIR = os.path.join(PLUGIN_ROOT, "python")
@@ -39,7 +40,7 @@ class FakeWebBackend:
     def disconnect(self):
         pass
 
-    def probe_state(self):
+    def probe_state(self, auto_mute: bool = False):
         v = self.videos[self.index]
         return {
             "title": v["title"],
@@ -183,6 +184,32 @@ class TestCourseSkipEngine(unittest.TestCase):
         self.assertIn("click_points", res["error"])
         self.assertEqual(self.engine.quizzes_answered, 0)
         self.assertEqual(self.engine.state, "WAITING_QUIZ")
+
+    def test_profile_memory_report_and_redacted_diagnostics(self) -> None:
+        # 1. 启动并修改自动静音与免打扰，验证平台记忆持久化
+        self.assertTrue(self.engine.start({"mode": "web", "post_video_delay_sec": 0.3, "show_overlay": False})["ok"])
+        self.assertTrue(self.engine.control("set_auto_mute", {"value": True})["ok"])
+        self.assertTrue(self.engine.control("set_quiet_mode", {"value": True})["ok"])
+        self.assertTrue(self.engine.notifier.quiet_mode)
+        saved = self.engine.profile_store.get(self.engine.profile_key)
+        self.assertEqual(saved.get("auto_mute"), True)
+        self.assertEqual(saved.get("quiet_mode"), True)
+
+        # 2. 记录视频并导出 Markdown 复盘报告
+        self.engine.report_writer.record_video("测试课时1", 120.0)
+        exp = self.engine.control("export_report")
+        self.assertTrue(exp["ok"])
+        self.assertTrue(os.path.exists(exp["report_path"]))
+
+        # 3. 脱敏诊断报告隐藏本机用户名与邮箱
+        self.engine.log(r"测试敏感日志 C:\Users\AliceSecret\Desktop user@example.com token=secret123")
+        diag = self.engine.get_diagnostics()
+        self.assertTrue(diag["ok"])
+        self.assertNotIn("AliceSecret", diag["report"])
+        self.assertNotIn("user@example.com", diag["report"])
+        self.assertNotIn("secret123", diag["report"])
+        self.assertIn("<USER>", diag["report"])
+        self.assertIn("<EMAIL>", diag["report"])
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ function createMockCtx(mockAttachments) {
   };
 }
 
-test('插件元数据与 9 个工具完整注册', async () => {
+test('插件元数据与 10 个工具完整注册', async () => {
   assert.equal(pluginName, 'dsh-courseskip');
   const ctx = createMockCtx(undefined);
   apply(ctx, { checkMode: true, postVideoDelaySec: 1.5 });
@@ -52,6 +52,7 @@ test('插件元数据与 9 个工具完整注册', async () => {
     'courseskip_set_duration',
     'courseskip_answer_quiz',
     'courseskip_control',
+    'courseskip_doctor',
     'courseskip_alert',
   ];
   for (const toolName of expected) {
@@ -131,6 +132,12 @@ test('Node <-> Python 守护进程端到端通信：状态、目标列表、控�
     assert.equal(tRes.ok, true);
     assert.ok(Array.isArray(tRes.desktop_targets));
     assert.ok(Array.isArray(tRes.web_targets));
+
+    const doctorTool = ctx.registered.get('courseskip_doctor');
+    const docRes = await doctorTool.execute({}, {});
+    assert.equal(docRes.ok, true);
+    assert.match(docRes.report, /dsh-courseskip 诊断信息/);
+    assert.match(docRes.report, /issues\/new/);
   } finally {
     await ctx.dispose();
     rmSync(stateDir, { recursive: true, force: true });

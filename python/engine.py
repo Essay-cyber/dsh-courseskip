@@ -20,6 +20,14 @@ from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from notifier import Notifier
+from profiles import (
+    ProfileStore,
+    ReportWriter,
+    build_diagnostic_report,
+    check_latest_github_version_async,
+    normalize_profile_key,
+    read_plugin_version,
+)
 from web_backend import WebCDPBackend
 from win32_backend import Win32DesktopBackend
 
@@ -105,9 +113,18 @@ class CourseSkipEngine:
         self.check_mode: bool = bool(cfg.get("checkMode", True))
         self.post_video_delay_sec: float = float(cfg.get("postVideoDelaySec", 1.5))
         self.enable_alerts: bool = bool(cfg.get("enableAlerts", True))
+        self.auto_mute: bool = bool(cfg.get("autoMute", False))
+        self.quiet_mode: bool = bool(cfg.get("quietMode", False))
         self.cdp_port: int = int(cfg.get("cdpPort", 9222))
 
+        self.plugin_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.current_version: str = read_plugin_version(self.plugin_root)
+        self.latest_version: str = ""
+
         self.notifier = Notifier(state_dir=state_dir)
+        self.notifier.quiet_mode = self.quiet_mode
+        self.profile_store = ProfileStore(state_dir=state_dir)
+        self.report_writer = ReportWriter(state_dir=state_dir)
         self.web_backend = WebCDPBackend(cdp_port=self.cdp_port)
         self.desktop_backend = Win32DesktopBackend()
 
@@ -118,12 +135,14 @@ class CourseSkipEngine:
 
         self.state: str = "IDLE"  # IDLE | RUNNING | PAUSED | WAITING_QUIZ | PAUSED_NEED_USER | COMPLETED | STOPPED
         self.mode: str = ""  # "web" | "desktop"
+        self.profile_key: str = ""
         self.target_label: str = ""
         self.current_video_title: str = ""
         self.max_videos: int = 0
         self.next_button_selector: str = ""
         self.next_button_point: Optional[Tuple[int, int]] = None
         self.next_shortcut: str = "PageDown"
+        self.last_report_path: str = ""
 
         self.tracker = DurationTracker()
         self.videos_completed: int = 0
@@ -135,6 +154,30 @@ class CourseSkipEngine:
         self._stop_flag = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._shot_seq: int = 0
+
+        # 后台静默检查 GitHub 新版本
+        check_latest_github_version_async(self.current_version, self._on_latest_version_found)
+
+    def _on_latest_version_found(self, ver: str) -> None:
+        with self._lock:
+            self.latest_version = ver
+            self.log(f"检测到 GitHub 新版本 v{ver}（当前 v{self.current_version}），可双击 一键更新插件.bat 升级。")
+
+    def _save_current_profile(self) -> None:
+        if not self.profile_key:
+            return
+        self.profile_store.update(
+            self.profile_key,
+            {
+                "check_mode": self.check_mode,
+                "post_video_delay_sec": self.post_video_delay_sec,
+                "auto_mute": self.auto_mute,
+                "quiet_mode": self.quiet_mode,
+                "next_button_selector": self.next_button_selector,
+                "next_button_point": list(self.next_button_point) if self.next_button_point else None,
+                "next_shortcut": self.next_shortcut,
+            },
+        )
 
     def log(self, message: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -182,11 +225,19 @@ class CourseSkipEngine:
             return {
                 "state": self.state,
                 "mode": self.mode,
+                "profile_key": self.profile_key,
                 "target_label": self.target_label,
                 "current_video_title": self.current_video_title,
                 "check_mode": self.check_mode,
                 "post_video_delay_sec": self.post_video_delay_sec,
                 "enable_alerts": self.enable_alerts,
+                "auto_mute": self.auto_mute,
+                "quiet_mode": self.quiet_mode,
+                "current_version": self.current_version,
+                "latest_version": self.latest_version,
+                "last_report_path": self.last_report_path,
+                "needs_manual_action": self.state == "PAUSED_NEED_USER",
+                "next_button_point": list(self.next_button_point) if self.next_button_point else None,
                 "videos_completed": self.videos_completed,
                 "quizzes_answered": self.quizzes_answered,
                 "quizzes_corrected": self.quizzes_corrected,
@@ -239,7 +290,7 @@ class CourseSkipEngine:
             self.tracker = DurationTracker()
             self._pending_events.clear()
 
-            # 绑定目标
+            # 绑定目标并自动加载该平台的历史记忆配置
             try:
                 if mode == "web":
                     tab = self.web_backend.connect(
@@ -248,6 +299,7 @@ class CourseSkipEngine:
                     )
                     self.target_label = f"{tab.get('title') or tab.get('url')} (CDP:{self.cdp_port})"
                     self.current_video_title = tab.get("title") or ""
+                    self.profile_key = normalize_profile_key("web", str(tab.get("url") or tab.get("title") or ""))
                 else:
                     win = self.desktop_backend.attach(
                         hwnd=int(opts.get("target_hwnd") or 0),
@@ -255,10 +307,37 @@ class CourseSkipEngine:
                     )
                     self.target_label = f"{win['title']} (HWND:{win['hwnd']})"
                     self.current_video_title = win["title"]
+                    self.profile_key = normalize_profile_key("desktop", str(win["title"]))
             except Exception as e:
                 self.state = "IDLE"
                 self.last_error = str(e)
                 return {"ok": False, "error": str(e)}
+
+            saved = self.profile_store.get(self.profile_key)
+            if saved:
+                if "check_mode" not in opts and "check_mode" in saved:
+                    self.check_mode = bool(saved["check_mode"])
+                if "post_video_delay_sec" not in opts and "post_video_delay_sec" in saved:
+                    self.post_video_delay_sec = float(saved["post_video_delay_sec"])
+                if "auto_mute" not in opts and "auto_mute" in saved:
+                    self.auto_mute = bool(saved["auto_mute"])
+                if "quiet_mode" not in opts and "quiet_mode" in saved:
+                    self.quiet_mode = bool(saved["quiet_mode"])
+                    self.notifier.quiet_mode = self.quiet_mode
+                if not self.next_button_selector and saved.get("next_button_selector"):
+                    self.next_button_selector = str(saved["next_button_selector"])
+                if self.next_button_point is None and isinstance(saved.get("next_button_point"), list) and len(saved["next_button_point"]) == 2:
+                    self.next_button_point = (int(saved["next_button_point"][0]), int(saved["next_button_point"][1]))
+                if "next_shortcut" not in opts and saved.get("next_shortcut"):
+                    self.next_shortcut = str(saved["next_shortcut"])
+                self.log(f"已自动加载平台记忆配置 [{self.profile_key}]")
+            if "auto_mute" in opts:
+                self.auto_mute = bool(opts["auto_mute"])
+            if "quiet_mode" in opts:
+                self.quiet_mode = bool(opts["quiet_mode"])
+                self.notifier.quiet_mode = self.quiet_mode
+            self._save_current_profile()
+            self.report_writer.reset(mode=self.mode, target_label=self.target_label)
 
             init_dur = opts.get("initial_duration_sec")
             if init_dur is not None and float(init_dur) > 0:
@@ -450,6 +529,16 @@ class CourseSkipEngine:
             self.quizzes_answered += 1
             if corrected:
                 self.quizzes_corrected += 1
+            pq = self.pending_quiz or {}
+            self.report_writer.record_quiz(
+                summary=str(pq.get("summary") or ""),
+                draft=pq.get("draft_answer"),
+                final_options=selected,
+                final_text=text_answer,
+                corrected=corrected,
+                self_check_notes=self_check_notes,
+                screenshot_path=pq.get("screenshot_path"),
+            )
             self.log(
                 f"已完成答题并提交：{selected or text_answer}"
                 + (f"（检查模式已纠错：{self_check_notes}）" if corrected else (f"（复核通过：{self_check_notes}）" if self_check_notes else ""))
@@ -503,14 +592,45 @@ class CourseSkipEngine:
 
             if act == "set_check_mode":
                 self.check_mode = bool(payload.get("value", not self.check_mode))
+                self._save_current_profile()
                 self.log(f"检查模式已{'开启' if self.check_mode else '关闭'}")
                 return {"ok": True, "message": f"检查模式={'开' if self.check_mode else '关'}", "status": self.status_snapshot()}
 
             if act == "set_delay":
                 val = float(payload.get("delay_sec", 1.5))
                 self.post_video_delay_sec = max(0.2, min(10.0, val))
+                self._save_current_profile()
                 self.log(f"视频结束后切集延迟已调整为 {self.post_video_delay_sec:.1f} 秒")
                 return {"ok": True, "message": f"延迟已设为 {self.post_video_delay_sec:.1f}s", "status": self.status_snapshot()}
+
+            if act == "set_auto_mute":
+                self.auto_mute = bool(payload.get("value", not self.auto_mute))
+                self._save_current_profile()
+                self.log(f"网页视频自动静音已{'开启' if self.auto_mute else '关闭'}")
+                return {"ok": True, "message": f"自动静音={'开' if self.auto_mute else '关'}", "status": self.status_snapshot()}
+
+            if act == "set_quiet_mode":
+                self.quiet_mode = bool(payload.get("value", not self.quiet_mode))
+                self.notifier.quiet_mode = self.quiet_mode
+                self._save_current_profile()
+                self.log(f"免打扰模式（仅弹窗不响铃）已{'开启' if self.quiet_mode else '关闭'}")
+                return {"ok": True, "message": f"免打扰={'开' if self.quiet_mode else '关'}", "status": self.status_snapshot()}
+
+            if act == "export_report":
+                report_path = self.report_writer.write_markdown(status_label="手动导出")
+                if report_path:
+                    self.last_report_path = report_path
+                    self.log(f"已导出复盘报告：{report_path}")
+                    return {"ok": True, "message": f"报告已导出：{report_path}", "report_path": report_path, "status": self.status_snapshot()}
+                return {"ok": False, "error": "当前任务尚无视频或答题记录可导出"}
+
+            if act == "resume_after_manual":
+                self.last_error = ""
+                self.pending_quiz = None
+                self.state = "RUNNING"
+                self.tracker.resume()
+                self.log("用户已确认人工处理完成，继续自动刷课。")
+                return {"ok": True, "message": "已继续刷课", "status": self.status_snapshot()}
 
             if act == "test_alert":
                 kind = str(payload.get("alert_kind") or "error")
@@ -532,19 +652,42 @@ class CourseSkipEngine:
             self.notifier.notify_error("dsh-courseskip 刷课异常", message)
         self._push_event("exception", {"message": message})
 
+    def pick_next_button_point(self, delay_sec: float = 3.0) -> Dict[str, Any]:
+        """桌面端 3 秒拾取“下一集”按钮相对窗口物理坐标，并自动保存到平台记忆配置。"""
+        if self.mode != "desktop" or not self.desktop_backend.hwnd:
+            return {"ok": False, "error": "请先以桌面端模式启动并绑定目标窗口，再拾取下一集按钮坐标。"}
+        self.log(f"请在 {delay_sec:.0f} 秒内将鼠标移到“下一集”按钮上...")
+        try:
+            x, y = self.desktop_backend.pick_cursor_relative_point(delay_sec=delay_sec)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        with self._lock:
+            self.next_button_point = (x, y)
+            self._save_current_profile()
+            self.log(f"已拾取并保存下一集按钮坐标：({x}, {y})")
+            return {"ok": True, "point": [x, y], "status": self.status_snapshot()}
+
+    def get_diagnostics(self) -> Dict[str, Any]:
+        report = build_diagnostic_report(self, self.plugin_root)
+        return {"ok": True, "report": report, "status": self.status_snapshot()}
+
     def _trigger_completed(self) -> None:
         with self._lock:
             self.state = "COMPLETED"
             self.tracker.clear_previous()
+            report_path = self.report_writer.write_markdown(status_label="全部完成")
+            if report_path:
+                self.last_report_path = report_path
             summary = (
                 f"全部课程视频已刷完！\n"
                 f"共观看视频：{self.videos_completed} 个\n"
                 f"共自动答题：{self.quizzes_answered} 题（检查模式纠错 {self.quizzes_corrected} 次）"
+                + (f"\n复盘报告：{report_path}" if report_path else "")
             )
             self.log(summary.replace("\n", " | "))
         if self.enable_alerts:
             self.notifier.notify_completed("dsh-courseskip 刷课完成", summary)
-        self._push_event("completed", {"message": summary})
+        self._push_event("completed", {"message": summary, "report_path": self.last_report_path})
 
     def _switch_next_video(self) -> bool:
         try:
@@ -586,6 +729,7 @@ class CourseSkipEngine:
         with self._lock:
             prev_dur = self.tracker.clear_previous()
             self.videos_completed += 1
+            self.report_writer.record_video(self.current_video_title, prev_dur)
             self.log(f"已删除上一个视频时长记录（{prev_dur}s），累计完成 {self.videos_completed} 个视频。")
             if self.max_videos > 0 and self.videos_completed >= self.max_videos:
                 self._trigger_completed()
@@ -669,7 +813,7 @@ class CourseSkipEngine:
 
             try:
                 if mode == "web":
-                    probed = self.web_backend.probe_state()
+                    probed = self.web_backend.probe_state(auto_mute=self.auto_mute)
                     consecutive_errors = 0
                     title = probed.get("title") or self.current_video_title
                     page_url = str(probed.get("url") or "")

@@ -72,10 +72,12 @@ function summarizeStatus(st) {
   const dur = st.duration_tracker || {};
   const lines = [
     `状态：${st.state || 'IDLE'} | 模式：${st.mode || '-'} | 目标：${st.target_label || '-'}`,
-    `检查模式：${st.check_mode ? '已开启（答题后强制二次复核）' : '已关闭'} | 结束切集延迟：${st.post_video_delay_sec ?? 1.5} 秒`,
+    `检查模式：${st.check_mode ? '已开启（答题后强制二次复核）' : '已关闭'} | 结束切集延迟：${st.post_video_delay_sec ?? 1.5} 秒 | 网页静音：${st.auto_mute ? '开' : '关'} | 免打扰：${st.quiet_mode ? '开' : '关'}`,
     `当前视频：${st.current_video_title || '未识别'} | 已记录时长：${dur.active ? formatSeconds(dur.recorded_duration_sec) : '无（已清除/未开始）'} | 剩余计时：${dur.active ? formatSeconds(dur.remaining_sec) : '-'}`,
     `统计：已看完 ${st.videos_completed ?? 0} 个视频 | 已答 ${st.quizzes_answered ?? 0} 题（自检纠错 ${st.quizzes_corrected ?? 0} 次）`,
   ];
+  if (st.latest_version) lines.push(`发现新版本：v${st.latest_version}（当前 v${st.current_version}），可双击插件目录下 一键更新插件.bat 升级。`);
+  if (st.last_report_path) lines.push(`复盘报告：${st.last_report_path}`);
   if (st.last_error) lines.push(`最近异常：${st.last_error}`);
   if (st.pending_quiz) {
     lines.push(`待处理习题：${st.pending_quiz.summary || '已检测到题目画面，请看图作答'}`);
@@ -412,7 +414,7 @@ function buildTools(ctx, bridge) {
       parameters: params(
         {
           action: str(
-            '控制指令："pause" | "resume" | "stop" | "next_video" | "set_check_mode" | "set_delay" | "show_overlay" | "hide_overlay" | "test_alert"',
+            '控制指令："pause" | "resume" | "resume_after_manual" | "stop" | "next_video" | "set_check_mode" | "set_delay" | "set_auto_mute" | "set_quiet_mode" | "export_report" | "show_overlay" | "hide_overlay" | "test_alert"',
           ),
           value: bool('用于 set_check_mode 的布尔值'),
           delay_sec: num('用于 set_delay 的延迟秒数（如 1.5）'),
@@ -432,6 +434,26 @@ function buildTools(ctx, bridge) {
       execute: async (args, exec) => {
         try {
           return await bridge.request('/api/control', args || {}, { signal: exec?.signal, timeoutMs: 15000 });
+        } catch (e) {
+          return { ok: false, error: String(e?.message || e) };
+        }
+      },
+    },
+
+    {
+      name: 'courseskip_doctor',
+      description:
+        '生成自动脱敏的环境诊断报告（含插件版本、系统信息、当前状态与最近 30 条日志，自动隐藏用户名与凭证），用于快速排查故障或向 GitHub 仓库提交 Issue 反馈。',
+      parameters: params({}),
+      output: {
+        schema: OBJECT_SCHEMA,
+        render: (_args, v) => textBlocks([v.ok ? v.report : `生成诊断报告失败：${v.error}`]),
+      },
+      presentCall: () => ({ card: 'generic', title: '生成脱敏诊断报告' }),
+      timeoutMs: 15000,
+      execute: async (_args, exec) => {
+        try {
+          return await bridge.request('/api/diagnostics', {}, { signal: exec?.signal, timeoutMs: 10000 });
         } catch (e) {
           return { ok: false, error: String(e?.message || e) };
         }

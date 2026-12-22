@@ -337,41 +337,48 @@ class WebCDPBackend:
         except Exception:
             return False
 
-    def probe_state(self) -> Dict[str, Any]:
-        """探测网页当前视频播放状态（支持同源 iframe）、小节标题以及是否出现习题。"""
-        js = r"""
-        (() => {
-          const collectDocs = (root, out = []) => {
+    def probe_state(self, auto_mute: bool = False) -> Dict[str, Any]:
+        """探测网页当前视频播放状态（支持同源 iframe 与自动静音）、小节标题以及是否出现习题。"""
+        mute_flag = "true" if auto_mute else "false"
+        js = f"""
+        (() => {{
+          const autoMute = {mute_flag};
+          const collectDocs = (root, out = []) => {{
             if (!root || out.includes(root)) return out;
             out.push(root);
-            for (const f of Array.from(root.querySelectorAll('iframe'))) {
-              try { if (f.contentDocument) collectDocs(f.contentDocument, out); } catch (e) {}
-            }
+            for (const f of Array.from(root.querySelectorAll('iframe'))) {{
+              try {{ if (f.contentDocument) collectDocs(f.contentDocument, out); }} catch (e) {{}}
+            }}
             return out;
-          };
+          }};
           const docs = collectDocs(document);
-          const videos = docs.flatMap(d => Array.from(d.querySelectorAll('video'))).filter(v => {
+          const videos = docs.flatMap(d => Array.from(d.querySelectorAll('video'))).filter(v => {{
             const rect = v.getBoundingClientRect();
             return (rect.width > 50 && rect.height > 50) || v.readyState > 0 || v.currentSrc;
-          });
+          }});
           let videoInfo = null;
-          if (videos.length > 0) {
+          if (videos.length > 0) {{
+            if (autoMute) {{
+              for (const vid of videos) {{
+                try {{ if (!vid.muted) vid.muted = true; }} catch (e) {{}}
+              }}
+            }}
             const v = videos.sort((a, b) => (b.duration || 0) - (a.duration || 0))[0];
             const duration = Number.isFinite(v.duration) ? v.duration : 0;
             const currentTime = Number.isFinite(v.currentTime) ? v.currentTime : 0;
             const nearEnd = duration > 0 && currentTime >= duration - 1.2;
-            if (v.paused && !v.ended && !nearEnd && duration > 0) {
-              try {
+            if (v.paused && !v.ended && !nearEnd && duration > 0) {{
+              try {{
                 const p = v.play();
-                if (p && typeof p.catch === 'function') {
-                  p.catch(() => {
+                if (p && typeof p.catch === 'function') {{
+                  p.catch(() => {{
                     v.muted = true;
-                    v.play().catch(() => {});
-                  });
-                }
-              } catch (e) {}
-            }
-            videoInfo = {
+                    v.play().catch(() => {{}});
+                  }});
+                }}
+              }} catch (e) {{}}
+            }}
+            videoInfo = {{
               found: true,
               duration: duration,
               currentTime: currentTime,
@@ -379,19 +386,19 @@ class WebCDPBackend:
               paused: Boolean(v.paused),
               ended: Boolean(v.ended || nearEnd),
               src: v.currentSrc || v.src || '',
-            };
-          } else {
-            videoInfo = { found: false, duration: 0, currentTime: 0, remaining: 0, paused: false, ended: false, src: '' };
-          }
+            }};
+          }} else {{
+            videoInfo = {{ found: false, duration: 0, currentTime: 0, remaining: 0, paused: false, ended: false, src: '' }};
+          }}
 
-          const isVisible = (el) => {
+          const isVisible = (el) => {{
             if (!el) return false;
             const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
             const style = win.getComputedStyle(el);
             if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
             const r = el.getBoundingClientRect();
             return r.width > 4 && r.height > 4;
-          };
+          }};
 
           // 精准提取当前小节标题（过滤“目录/讨论区”等通用导航词）
           let unitTitle = '';
@@ -399,80 +406,78 @@ class WebCDPBackend:
           const headingNodes = Array.from(document.querySelectorAll(
             '.title-fl, .leaf-title, .course-title, [class*="header"] h1, [class*="header"] h2, main h1, main h2'
           ));
-          for (const h of headingNodes) {
+          for (const h of headingNodes) {{
             if (!isVisible(h)) continue;
-            const t = (h.innerText || '').trim().split('\n')[0].trim();
-            if (t && t.length >= 2 && t.length <= 80 && !ignoreTitles.has(t)) {
+            const t = (h.innerText || '').trim().split('\\n')[0].trim();
+            if (t && t.length >= 2 && t.length <= 80 && !ignoreTitles.has(t)) {{
               unitTitle = t;
               break;
-            }
-          }
+            }}
+          }}
 
           // 跨同源 iframe 检测可见习题（视频播放中严格排除讲稿/知识导引/讨论区误判）
-          const isDiscussionOrGuide = (el) => {
+          const isDiscussionOrGuide = (el) => {{
             const cls = (typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')).toLowerCase();
             if (/comment|discuss|guide|transcript|caption|subtitle|outline|catalog|sidebar|menu/.test(cls)) return true;
             return false;
-          };
-          const inputs = docs.flatMap(d => Array.from(d.querySelectorAll('input[type="radio"], input[type="checkbox"]'))).filter(el => {
+          }};
+          const inputs = docs.flatMap(d => Array.from(d.querySelectorAll('input[type="radio"], input[type="checkbox"]'))).filter(el => {{
             if (!isVisible(el)) return false;
             let p = el.parentElement;
-            while (p && p !== el.ownerDocument.body) {
+            while (p && p !== el.ownerDocument.body) {{
               if (isDiscussionOrGuide(p)) return false;
               p = p.parentElement;
-            }
+            }}
             return true;
-          });
+          }});
           const videoPlaying = Boolean(videoInfo && videoInfo.found && !videoInfo.paused && !videoInfo.ended);
           const quizContainers = docs.flatMap(d => Array.from(d.querySelectorAll(
             '.quiz, .question, .exam, [class*="quiz"], [class*="Question"], [class*="TiMu"], [role="dialog"], [class*="modal"], [class*="popup"]'
-          ))).filter(el => {
+          ))).filter(el => {{
             if (!isVisible(el) || isDiscussionOrGuide(el)) return false;
             const hasOptionInput = Boolean(el.querySelector('input[type="radio"], input[type="checkbox"]'));
-            if (videoPlaying && !hasOptionInput) {
-              // 视频正常播放中，只有带明确“提交/答题”按钮的弹窗才算中途弹窗题
+            if (videoPlaying && !hasOptionInput) {{
               const btnTxt = Array.from(el.querySelectorAll('button, [role="button"]')).map(b => (b.innerText || '').trim()).join(' ');
               if (!/(提交|作答|确定|继续播放)/.test(btnTxt)) return false;
-            }
+            }}
             const txt = (el.innerText || '').trim();
-            return txt.length >= 8 && (hasOptionInput || /[A-D][\.、]\s*\S/.test(txt));
-          });
+            return txt.length >= 8 && (hasOptionInput || /[A-D][\\.、]\\s*\\S/.test(txt));
+          }});
 
           let quiz = null;
-          if (inputs.length >= 2 || quizContainers.length > 0) {
+          if (inputs.length >= 2 || quizContainers.length > 0) {{
             const root = quizContainers[0] || (inputs[0] && inputs[0].ownerDocument.body) || document.body;
             const options = [];
             const labels = Array.from(root.querySelectorAll('label, li, .option, [class*="option"], [class*="Option"]')).filter(isVisible);
-            for (const lb of labels.slice(0, 12)) {
-              const t = (lb.innerText || '').trim().replace(/\s+/g, ' ');
+            for (const lb of labels.slice(0, 12)) {{
+              const t = (lb.innerText || '').trim().replace(/\\s+/g, ' ');
               if (t && t.length <= 200) options.push(t);
-            }
-            quiz = {
+            }}
+            quiz = {{
               detected: true,
               text_preview: (root.innerText || '').trim().slice(0, 800),
               option_count: inputs.length || options.length,
               options: options.slice(0, 10),
-            };
-          } else {
-            quiz = { detected: false };
-          }
+            }};
+          }} else {{
+            quiz = {{ detected: false }};
+          }}
 
-          // 检测页面是否仍有未完成进度（避免切集偶发失败时误报“全部刷完”）
           let hasUnfinishedHint = false;
           const bodyHeadText = (document.body && document.body.innerText ? document.body.innerText.slice(0, 1200) : '');
-          const pctMatch = bodyHeadText.match(/完成度[：:\s]*(\d+(?:\.\d+)?)%/);
-          if (pctMatch && Number(pctMatch[1]) < 99.9) {
+          const pctMatch = bodyHeadText.match(/完成度[：:\\s]*(\\d+(?:\\.\\d+)?)%/);
+          if (pctMatch && Number(pctMatch[1]) < 99.9) {{
             hasUnfinishedHint = true;
-          }
+          }}
 
-          return {
+          return {{
             title: unitTitle || document.title || '',
             url: location.href || '',
             video: videoInfo,
             quiz: quiz,
             has_unfinished_hint: hasUnfinishedHint,
-          };
-        })();
+          }};
+        }})();
         """
         return self.evaluate(js) or {}
 

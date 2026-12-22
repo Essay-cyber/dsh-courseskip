@@ -66,6 +66,7 @@ class Notifier:
         os.makedirs(self.sound_dir, exist_ok=True)
         self.error_wav = os.path.join(self.sound_dir, "alert_error.wav")
         self.completed_wav = os.path.join(self.sound_dir, "alert_completed.wav")
+        self.quiet_mode: bool = False
         self.history: List[dict] = []
         self._ensure_sounds()
 
@@ -87,7 +88,7 @@ class Notifier:
         return os.environ.get("DSH_COURSESKIP_HEADLESS_ALERTS") == "1"
 
     def play_sound(self, kind: str) -> None:
-        if self._is_headless() or winsound is None:
+        if self._is_headless() or self.quiet_mode or winsound is None:
             return
         wav_path = self.completed_wav if kind == "completed" else self.error_wav
         try:

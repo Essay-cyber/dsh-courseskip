@@ -70,6 +70,8 @@ user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
 user32.MapVirtualKeyW.restype = wt.UINT
 user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.COLORREF, wt.BYTE, wt.DWORD]
 user32.SetLayeredWindowAttributes.restype = wt.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+user32.GetCursorPos.restype = wt.BOOL
 
 if hasattr(user32, "GetWindowLongPtrW"):
     _GetWindowLongPtr = user32.GetWindowLongPtrW
@@ -480,6 +482,23 @@ class Win32DesktopBackend:
             return True
 
         return self._with_unminimized_silent(_do_key)
+
+    def pick_cursor_relative_point(self, delay_sec: float = 3.0) -> Tuple[int, int]:
+        """
+        等待 delay_sec 秒让用户把鼠标移到目标按钮（如“下一集”）上，
+        读取当前鼠标物理坐标并换算为相对于绑定窗口左上角的 (x, y)。
+        """
+        if not self.hwnd or not user32.IsWindow(self.hwnd):
+            raise RuntimeError("尚未绑定有效的原生桌面窗口")
+        time.sleep(max(0.5, min(10.0, float(delay_sec))))
+        pt = wt.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            raise RuntimeError("读取鼠标坐标失败")
+        win_rect = wt.RECT()
+        user32.GetWindowRect(self.hwnd, ctypes.byref(win_rect))
+        rel_x = int(pt.x - win_rect.left)
+        rel_y = int(pt.y - win_rect.top)
+        return max(0, rel_x), max(0, rel_y)
 
     def next_video(
         self,

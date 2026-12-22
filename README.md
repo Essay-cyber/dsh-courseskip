@@ -120,7 +120,8 @@ Start-Process msedge -ArgumentList '--remote-debugging-port=9222', "--user-data-
 | `courseskip_capture_frame` | 随时后台捕获当前课程/习题画面并直接映射给 DeepSeek |
 | `courseskip_set_duration` | 手动写入或修正当前视频时长（秒）并立即开始倒计时 |
 | `courseskip_answer_quiz` | 提交题目答案（支持检查模式 `draft -> verified` 二阶段复核与 `unanswerable` 呼叫人工） |
-| `courseskip_control` | 暂停/恢复/停止、强制切下一集、开关检查模式、微调延迟秒数、显隐悬浮窗、测试提醒音效 |
+| `courseskip_control` | 暂停/恢复/人工处理后继续、停止、切下一集、开关检查模式/网页静音/免打扰、调整延迟、导出复盘报告、显隐悬浮窗 |
+| `courseskip_doctor` | 生成自动脱敏的环境诊断报告（自动隐藏用户名与凭证），附带 GitHub Issue 反馈链接 |
 | `courseskip_alert` | 主动触发异常警示或刷课完成弹窗与音效 |
 
 ---
