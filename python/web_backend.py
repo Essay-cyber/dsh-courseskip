@@ -150,6 +150,8 @@ class WebCDPBackend:
         self._ws_lock = threading.RLock()
         self._keepalive_script_registered: bool = False
         self._keepalive_active: bool = True
+        self._force_mute: bool = False
+        self._mute_script_id: Optional[str] = None
 
     @staticmethod
     def list_tabs(cdp_port: int = 9222, keyword: str = "") -> List[Dict[str, Any]]:
@@ -215,9 +217,12 @@ class WebCDPBackend:
             self.ws = SimpleWebSocket(chosen["ws_url"], timeout=8.0)
             self.target = chosen
             self._keepalive_script_registered = False
+            self._mute_script_id = None
             self._send_raw("Page.enable")
             self._send_raw("Runtime.enable")
             self.enable_background_keepalive(active=self._keepalive_active)
+            if self._force_mute:
+                self.set_force_mute(True)
             return chosen
 
     def reconnect(self) -> Dict[str, Any]:
@@ -389,6 +394,186 @@ class WebCDPBackend:
             return
         self.enable_background_keepalive(active=self._keepalive_active)
 
+    @staticmethod
+    def _build_force_mute_js(enabled: bool = True) -> str:
+        flag_js = "true" if enabled else "false"
+        return f"""
+        (() => {{
+          const installMuteOnWindow = (win) => {{
+            try {{
+              if (!win || !win.document) return;
+              const doc = win.document;
+              win.__dshCourseSkipForceMute = {flag_js};
+
+              // 递归收集所有 <video> / <audio>（穿透 Shadow DOM）
+              const collectMedia = (root, out = []) => {{
+                if (!root) return out;
+                try {{
+                  for (const el of Array.from(root.querySelectorAll('video, audio'))) {{
+                    out.push(el);
+                  }}
+                  for (const host of Array.from(root.querySelectorAll('*'))) {{
+                    if (host.shadowRoot) collectMedia(host.shadowRoot, out);
+                  }}
+                }} catch (e) {{}}
+                return out;
+              }};
+
+              if (!win.__dshMutePatched && win.HTMLMediaElement && win.HTMLMediaElement.prototype) {{
+                win.__dshMutePatched = true;
+                const proto = win.HTMLMediaElement.prototype;
+                const origMutedDesc = Object.getOwnPropertyDescriptor(proto, 'muted');
+                const origVolDesc = Object.getOwnPropertyDescriptor(proto, 'volume');
+                win.__dshOrigMutedSet = origMutedDesc && origMutedDesc.set;
+                win.__dshOrigVolSet = origVolDesc && origVolDesc.set;
+
+                if (origMutedDesc && origMutedDesc.set && origMutedDesc.configurable) {{
+                  Object.defineProperty(proto, 'muted', {{
+                    configurable: true,
+                    enumerable: true,
+                    get() {{
+                      return origMutedDesc.get ? origMutedDesc.get.call(this) : true;
+                    }},
+                    set(val) {{
+                      if (win.__dshCourseSkipForceMute) {{
+                        origMutedDesc.set.call(this, true);
+                      }} else {{
+                        origMutedDesc.set.call(this, Boolean(val));
+                      }}
+                    }},
+                  }});
+                }}
+
+                if (origVolDesc && origVolDesc.set && origVolDesc.configurable) {{
+                  Object.defineProperty(proto, 'volume', {{
+                    configurable: true,
+                    enumerable: true,
+                    get() {{
+                      return origVolDesc.get ? origVolDesc.get.call(this) : 0;
+                    }},
+                    set(val) {{
+                      if (win.__dshCourseSkipForceMute) {{
+                        origVolDesc.set.call(this, 0);
+                      }} else {{
+                        origVolDesc.set.call(this, val);
+                      }}
+                    }},
+                  }});
+                }}
+
+                // 拦截新建的 Web Audio API AudioContext，开启强制静音时直接挂起
+                win.__dshAudioCtxs = [];
+                for (const key of ['AudioContext', 'webkitAudioContext']) {{
+                  const OrigAC = win[key];
+                  if (typeof OrigAC === 'function' && !OrigAC.__dshWrapped) {{
+                    const WrappedAC = function(...args) {{
+                      const ctx = new OrigAC(...args);
+                      try {{
+                        win.__dshAudioCtxs.push(ctx);
+                        if (win.__dshCourseSkipForceMute && typeof ctx.suspend === 'function') {{
+                          ctx.suspend().catch(() => {{}});
+                        }}
+                      }} catch (e) {{}}
+                      return ctx;
+                    }};
+                    WrappedAC.prototype = OrigAC.prototype;
+                    WrappedAC.__dshWrapped = true;
+                    try {{ win[key] = WrappedAC; }} catch (e) {{}}
+                  }}
+                }}
+
+                const enforceOne = (el) => {{
+                  if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+                  if (win.__dshCourseSkipForceMute) {{
+                    try {{
+                      if (win.__dshOrigMutedSet) win.__dshOrigMutedSet.call(el, true);
+                      else el.muted = true;
+                    }} catch (e) {{}}
+                    try {{
+                      if (win.__dshOrigVolSet) win.__dshOrigVolSet.call(el, 0);
+                      else el.volume = 0;
+                    }} catch (e) {{}}
+                  }}
+                }};
+                for (const ev of ['volumechange', 'play', 'playing', 'loadedmetadata']) {{
+                  doc.addEventListener(ev, (e) => {{
+                    if (win.__dshCourseSkipForceMute) enforceOne(e && e.target);
+                  }}, true);
+                }}
+              }}
+
+              // 立即对当前文档内全部音视频元素和已捕获 AudioContext 执行切断/恢复
+              const mediaList = collectMedia(doc);
+              for (const el of mediaList) {{
+                try {{
+                  if (win.__dshCourseSkipForceMute) {{
+                    if (el.__dshSavedVol === undefined && Number.isFinite(el.volume) && el.volume > 0) {{
+                      el.__dshSavedVol = el.volume;
+                    }}
+                    if (win.__dshOrigMutedSet) win.__dshOrigMutedSet.call(el, true);
+                    else el.muted = true;
+                    if (win.__dshOrigVolSet) win.__dshOrigVolSet.call(el, 0);
+                    else el.volume = 0;
+                  }} else {{
+                    if (win.__dshOrigMutedSet) win.__dshOrigMutedSet.call(el, false);
+                    else el.muted = false;
+                    const restoreVol = (typeof el.__dshSavedVol === 'number' && el.__dshSavedVol > 0) ? el.__dshSavedVol : 1;
+                    if (win.__dshOrigVolSet) win.__dshOrigVolSet.call(el, restoreVol);
+                    else el.volume = restoreVol;
+                  }}
+                }} catch (e) {{}}
+              }}
+
+              if (Array.isArray(win.__dshAudioCtxs)) {{
+                for (const ctx of win.__dshAudioCtxs) {{
+                  try {{
+                    if (win.__dshCourseSkipForceMute && typeof ctx.suspend === 'function') {{
+                      ctx.suspend().catch(() => {{}});
+                    }} else if (!win.__dshCourseSkipForceMute && typeof ctx.resume === 'function') {{
+                      ctx.resume().catch(() => {{}});
+                    }}
+                  }} catch (e) {{}}
+                }}
+              }}
+
+              for (const f of Array.from(doc.querySelectorAll('iframe'))) {{
+                try {{ if (f.contentWindow) installMuteOnWindow(f.contentWindow); }} catch (e) {{}}
+              }}
+            }} catch (e) {{}}
+          }};
+          installMuteOnWindow(window);
+          return true;
+        }})();
+        """
+
+    def set_force_mute(self, enabled: bool) -> bool:
+        """
+        彻底切断/恢复网页声音：
+        1. 劫持 HTMLMediaElement.prototype.muted / volume 的 setter，防止播放器自动恢复音量；
+        2. 穿透同源 iframe 与 Shadow DOM 强制所有 <video>/<audio> 为 muted=true 且 volume=0，并挂起 Web Audio；
+        3. 注册 Page.addScriptToEvaluateOnNewDocument，切下一集/刷新页面时零延迟静音。
+        """
+        self._force_mute = bool(enabled)
+        if self.ws is None:
+            return False
+        if self._mute_script_id:
+            try:
+                self.send("Page.removeScriptToEvaluateOnNewDocument", {"identifier": self._mute_script_id})
+            except Exception:
+                pass
+            self._mute_script_id = None
+        js = self._build_force_mute_js(enabled=self._force_mute)
+        if self._force_mute:
+            try:
+                res = self.send("Page.addScriptToEvaluateOnNewDocument", {"source": js})
+                self._mute_script_id = res.get("identifier")
+            except Exception:
+                pass
+        try:
+            return bool(self.evaluate(js))
+        except Exception:
+            return False
+
     def dispatch_mouse_click(self, x: float, y: float) -> bool:
         """通过 CDP Input.dispatchMouseEvent 发送真实硬件级鼠标点击，用于 DOM .click() 失效时的强力兜底。"""
         try:
@@ -470,8 +655,13 @@ class WebCDPBackend:
           let mainNearEnd = false;
           if (videos.length > 0) {{
             if (autoMute) {{
-              for (const vid of videos) {{
-                try {{ if (!vid.muted) vid.muted = true; }} catch (e) {{}}
+              for (const d of docs) {{
+                for (const m of Array.from(d.querySelectorAll('video, audio'))) {{
+                  try {{
+                    if (!m.muted) m.muted = true;
+                    if (m.volume !== 0) m.volume = 0;
+                  }} catch (e) {{}}
+                }}
               }}
             }}
             const v = videos.sort((a, b) => (b.duration || 0) - (a.duration || 0))[0];

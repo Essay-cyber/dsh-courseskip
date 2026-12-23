@@ -336,6 +336,11 @@ class CourseSkipEngine:
             if "quiet_mode" in opts:
                 self.quiet_mode = bool(opts["quiet_mode"])
                 self.notifier.quiet_mode = self.quiet_mode
+            if self.mode == "web" and hasattr(self.web_backend, "set_force_mute"):
+                try:
+                    self.web_backend.set_force_mute(self.auto_mute)
+                except Exception:
+                    pass
             self._save_current_profile()
             self.report_writer.reset(mode=self.mode, target_label=self.target_label)
 
@@ -653,7 +658,12 @@ class CourseSkipEngine:
             if act == "set_auto_mute":
                 self.auto_mute = bool(payload.get("value", not self.auto_mute))
                 self._save_current_profile()
-                self.log(f"网页视频自动静音已{'开启' if self.auto_mute else '关闭'}")
+                if self.mode == "web" and hasattr(self.web_backend, "set_force_mute"):
+                    try:
+                        self.web_backend.set_force_mute(self.auto_mute)
+                    except Exception:
+                        pass
+                self.log(f"网页强制静音（彻底切断音频）已{'开启' if self.auto_mute else '关闭'}")
                 return {"ok": True, "message": f"自动静音={'开' if self.auto_mute else '关'}", "status": self.status_snapshot()}
 
             if act == "set_quiet_mode":
@@ -862,6 +872,8 @@ class CourseSkipEngine:
                 try:
                     if hasattr(self.web_backend, "enable_background_keepalive"):
                         self.web_backend.enable_background_keepalive(active=True)
+                    if hasattr(self.web_backend, "set_force_mute"):
+                        self.web_backend.set_force_mute(self.auto_mute)
                     if hasattr(self.web_backend, "ensure_playing"):
                         self.web_backend.ensure_playing()
                 except Exception:
