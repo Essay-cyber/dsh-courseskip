@@ -148,6 +148,8 @@ class WebCDPBackend:
         self._last_keyword: str = ""
         self._cmd_id = 0
         self._ws_lock = threading.RLock()
+        self._keepalive_script_registered: bool = False
+        self._keepalive_active: bool = True
 
     @staticmethod
     def list_tabs(cdp_port: int = 9222, keyword: str = "") -> List[Dict[str, Any]]:
@@ -212,9 +214,10 @@ class WebCDPBackend:
             self.disconnect()
             self.ws = SimpleWebSocket(chosen["ws_url"], timeout=8.0)
             self.target = chosen
+            self._keepalive_script_registered = False
             self._send_raw("Page.enable")
             self._send_raw("Runtime.enable")
-            self.enable_background_keepalive()
+            self.enable_background_keepalive(active=self._keepalive_active)
             return chosen
 
     def reconnect(self) -> Dict[str, Any]:
@@ -266,32 +269,138 @@ class WebCDPBackend:
             raise RuntimeError(f"页面脚本异常: {desc}")
         return res.get("result", {}).get("value")
 
-    def enable_background_keepalive(self) -> None:
-        """在浏览器窗口最小化时保持页面可见性状态与视频播放不被挂起。"""
-        js = r"""
-        (() => {
-          try {
-            if (!window.__dshCourseSkipKeepalive) {
-              window.__dshCourseSkipKeepalive = true;
-              Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
-              Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
-              document.addEventListener('visibilitychange', (e) => {
-                e.stopImmediatePropagation();
-              }, true);
-              window.addEventListener('blur', (e) => {
-                e.stopImmediatePropagation();
-              }, true);
-            }
-            return true;
-          } catch (e) {
-            return false;
-          }
-        })();
+    @staticmethod
+    def _build_keepalive_js(active: bool = True) -> str:
+        active_js = "true" if active else "false"
+        return f"""
+        (() => {{
+          const installOnWindow = (win) => {{
+            try {{
+              if (!win || !win.document) return;
+              const doc = win.document;
+              win.__dshCourseSkipAutoResume = {active_js};
+              if (!win.__dshCourseSkipKeepalive) {{
+                win.__dshCourseSkipKeepalive = true;
+                win.__dshLastUserActTs = 0;
+
+                const markUserAct = (e) => {{
+                  if (e && e.isTrusted) win.__dshLastUserActTs = Date.now();
+                }};
+                win.addEventListener('pointerdown', markUserAct, true);
+                win.addEventListener('keydown', markUserAct, true);
+
+                try {{ Object.defineProperty(doc, 'hidden', {{ get: () => false, configurable: true }}); }} catch (e) {{}}
+                try {{ Object.defineProperty(doc, 'visibilityState', {{ get: () => 'visible', configurable: true }}); }} catch (e) {{}}
+                try {{ Object.defineProperty(doc, 'webkitHidden', {{ get: () => false, configurable: true }}); }} catch (e) {{}}
+                try {{ Object.defineProperty(doc, 'webkitVisibilityState', {{ get: () => 'visible', configurable: true }}); }} catch (e) {{}}
+                try {{ doc.hasFocus = () => true; }} catch (e) {{}}
+                try {{ doc.onvisibilitychange = null; }} catch (e) {{}}
+                try {{ doc.onwebkitvisibilitychange = null; }} catch (e) {{}}
+                try {{ win.onblur = null; }} catch (e) {{}}
+
+                const blockEvent = (e) => {{
+                  if (win.__dshCourseSkipAutoResume) {{
+                    e.stopImmediatePropagation();
+                  }}
+                }};
+                for (const ev of ['visibilitychange', 'webkitvisibilitychange', 'pagehide']) {{
+                  doc.addEventListener(ev, blockEvent, true);
+                  win.addEventListener(ev, blockEvent, true);
+                }}
+                for (const ev of ['blur', 'focusout']) {{
+                  win.addEventListener(ev, blockEvent, true);
+                }}
+
+                // 拦截页面后续新绑定的切屏/失焦监听
+                if (!win.__dshPatchedAEL && win.EventTarget && win.EventTarget.prototype.addEventListener) {{
+                  win.__dshPatchedAEL = true;
+                  const origAEL = win.EventTarget.prototype.addEventListener;
+                  win.EventTarget.prototype.addEventListener = function(type, listener, options) {{
+                    if (
+                      win.__dshCourseSkipAutoResume &&
+                      (type === 'visibilitychange' || type === 'webkitvisibilitychange' || (this === win && type === 'blur'))
+                    ) {{
+                      return;
+                    }}
+                    return origAEL.call(this, type, listener, options);
+                  }};
+                }}
+
+                // 核心兜底：若页面在连接 CDP 之前已绑定最小化暂停逻辑，捕获 pause 事件并在 180ms 后自动拉起
+                doc.addEventListener('pause', (e) => {{
+                  try {{
+                    if (!win.__dshCourseSkipAutoResume) return;
+                    const v = e && e.target;
+                    if (!v || v.tagName !== 'VIDEO') return;
+                    if (v.ended || (Number.isFinite(v.duration) && v.duration > 0 && v.currentTime >= v.duration - 1.5)) return;
+                    if (Date.now() - (win.__dshLastUserActTs || 0) < 600) return;
+                    setTimeout(() => {{
+                      try {{
+                        if (!win.__dshCourseSkipAutoResume || !v.paused || v.ended) return;
+                        if (Number.isFinite(v.duration) && v.duration > 0 && v.currentTime >= v.duration - 1.5) return;
+                        // 若页面正弹出随堂选择题弹窗，不强行拉起播放，交由轮询引擎切入答题态
+                        const hasPopupQuiz = Boolean(doc.querySelector('input[type="radio"]:not([disabled]), [role="dialog"] input[type="checkbox"]'));
+                        if (hasPopupQuiz) return;
+                        const p = v.play();
+                        if (p && typeof p.catch === 'function') {{
+                          p.catch(() => {{
+                            v.muted = true;
+                            v.play().catch(() => {{}});
+                          }});
+                        }}
+                      }} catch (err) {{}}
+                    }}, 180);
+                  }} catch (err) {{}}
+                }}, true);
+              }}
+              for (const f of Array.from(doc.querySelectorAll('iframe'))) {{
+                try {{ if (f.contentWindow) installOnWindow(f.contentWindow); }} catch (e) {{}}
+              }}
+            }} catch (e) {{}}
+          }};
+          installOnWindow(window);
+          return true;
+        }})();
         """
+
+    def enable_background_keepalive(self, active: bool = True) -> None:
+        """在浏览器窗口最小化时保持页面聚焦、可见性状态与视频播放不被挂起（含同源 iframe 与跨页持久化）。"""
+        self._keepalive_active = bool(active)
+        try:
+            self.send("Emulation.setFocusEmulationEnabled", {"enabled": self._keepalive_active})
+        except Exception:
+            pass
+        js = self._build_keepalive_js(active=self._keepalive_active)
+        if self._keepalive_active and not self._keepalive_script_registered:
+            try:
+                self.send("Page.addScriptToEvaluateOnNewDocument", {"source": js})
+                self._keepalive_script_registered = True
+            except Exception:
+                pass
         try:
             self.evaluate(js)
         except Exception:
             pass
+
+    def set_keepalive_active(self, active: bool) -> None:
+        """动态开启/关闭自动防失焦拉起播放（暂停或停止刷课时设为 False，避免干扰用户手动暂停）。"""
+        self._keepalive_active = bool(active)
+        if self.ws is None:
+            return
+        self.enable_background_keepalive(active=self._keepalive_active)
+
+    def dispatch_mouse_click(self, x: float, y: float) -> bool:
+        """通过 CDP Input.dispatchMouseEvent 发送真实硬件级鼠标点击，用于 DOM .click() 失效时的强力兜底。"""
+        try:
+            cx, cy = float(x), float(y)
+            if cx <= 0 or cy <= 0:
+                return False
+            self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy, "button": "none"})
+            self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+            self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+            return True
+        except Exception:
+            return False
 
     def ensure_playing(self) -> bool:
         """当视频意外暂停或停滞时，主动尝试恢复播放（支持同源 iframe，含静音兜底与播放按钮点击）。"""
@@ -357,6 +466,8 @@ class WebCDPBackend:
             return (rect.width > 50 && rect.height > 50) || v.readyState > 0 || v.currentSrc;
           }});
           let videoInfo = null;
+          let mainVideo = null;
+          let mainNearEnd = false;
           if (videos.length > 0) {{
             if (autoMute) {{
               for (const vid of videos) {{
@@ -364,20 +475,11 @@ class WebCDPBackend:
               }}
             }}
             const v = videos.sort((a, b) => (b.duration || 0) - (a.duration || 0))[0];
+            mainVideo = v;
             const duration = Number.isFinite(v.duration) ? v.duration : 0;
             const currentTime = Number.isFinite(v.currentTime) ? v.currentTime : 0;
             const nearEnd = duration > 0 && currentTime >= duration - 1.2;
-            if (v.paused && !v.ended && !nearEnd && duration > 0) {{
-              try {{
-                const p = v.play();
-                if (p && typeof p.catch === 'function') {{
-                  p.catch(() => {{
-                    v.muted = true;
-                    v.play().catch(() => {{}});
-                  }});
-                }}
-              }} catch (e) {{}}
-            }}
+            mainNearEnd = nearEnd;
             videoInfo = {{
               found: true,
               duration: duration,
@@ -463,6 +565,19 @@ class WebCDPBackend:
             quiz = {{ detected: false }};
           }}
 
+          // 仅在确认未弹出习题时，才自动拉起意外暂停的视频，避免随堂测验弹窗被强行播放覆盖
+          if (!quiz.detected && mainVideo && mainVideo.paused && !mainVideo.ended && !mainNearEnd && videoInfo.duration > 0) {{
+            try {{
+              const p = mainVideo.play();
+              if (p && typeof p.catch === 'function') {{
+                p.catch(() => {{
+                  mainVideo.muted = true;
+                  mainVideo.play().catch(() => {{}});
+                }});
+              }}
+            }} catch (e) {{}}
+          }}
+
           let hasUnfinishedHint = false;
           const bodyHeadText = (document.body && document.body.innerText ? document.body.innerText.slice(0, 1200) : '');
           const pctMatch = bodyHeadText.match(/完成度[：:\\s]*(\\d+(?:\\.\\d+)?)%/);
@@ -505,18 +620,22 @@ class WebCDPBackend:
             "was_minimized": False,
         }
 
-    def click_next_video(self, custom_selector: str = "") -> Dict[str, Any]:
+    def click_next_video(self, custom_selector: str = "", skip_strategies: Optional[List[str]] = None) -> Dict[str, Any]:
         """
-        智能切换下一集（按优先级依次尝试 4 种策略，支持雨课堂/超星/智慧树跨章节目录）：
+        智能切换下一集（按优先级依次尝试 5 种策略，支持雨课堂/超星/智慧树跨章节目录，并支持按策略名跳过已试无效策略）：
         1. 用户自定义 CSS 选择器；
-        2. 顶部/右侧“下一节 / `>` 翻页箭头”按钮；
-        3. 左侧课程目录树扁平遍历（自动跨章节定位当前高亮项的下一个学习单元）；
-        4. 通用文字关键词匹配按钮。
+        2. 顶部/右侧明确“下一节 / `>` 翻页箭头”按钮；
+        3. 雨课堂右上角成对 `< >` 翻页图标按钮（支持 div/button/span/i/svg/a）；
+        4. 左侧课程目录树扁平遍历（支持 class/背景色含父级/当前标题文本匹配四重定位，完美跨章节）；
+        5. 通用文字关键词按钮 + 仅限目录容器内的 active 下一兄弟兜底。
         """
         sel_json = json.dumps(custom_selector or "")
+        skip_json = json.dumps(list(skip_strategies or []))
         js = f"""
         (() => {{
           const customSel = {sel_json};
+          const skipSet = new Set({skip_json});
+          const shouldSkip = (name) => skipSet.has(name);
           const isVisible = (el) => {{
             if (!el) return false;
             const style = window.getComputedStyle(el);
@@ -531,122 +650,236 @@ class WebCDPBackend:
             const cls = getCls(el);
             return /disabled|is-disabled|ban/i.test(cls);
           }};
-          const tryClick = (el, via) => {{
+          const videoRects = Array.from(document.querySelectorAll('video')).map(v => v.getBoundingClientRect()).filter(r => r.width > 80 && r.height > 80);
+          const isInsidePlayer = (el) => {{
+            if (!el) return false;
+            if (el.closest && el.closest('.vjs-control-bar, .xt_video_player_controls, .prism-controlbar, .dplayer-controller, [class*="control-bar"], [class*="controlbar"], [class*="video-control"]')) {{
+              return true;
+            }}
+            const r = el.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            return videoRects.some(vr => cx >= vr.left && cx <= vr.right && cy >= vr.top && cy <= vr.bottom);
+          }};
+          const resolveClickable = (el) => {{
+            if (!el) return null;
+            if (el.namespaceURI === 'http://www.w3.org/2000/svg') {{
+              return el.closest('button, a, [role="button"], span, div, li') || el;
+            }}
+            return el;
+          }};
+          const tryClick = (rawEl, via) => {{
+            const el = resolveClickable(rawEl);
             if (!isVisible(el) || isDisabled(el)) return null;
-            el.scrollIntoView({{ block: 'center', inline: 'center' }});
-            el.click();
-            return {{ clicked: true, via, text: (el.innerText || el.title || '').trim().replace(/\\s+/g, ' ').slice(0, 60) }};
+            try {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); }} catch (e) {{}}
+            const r = el.getBoundingClientRect();
+            const cx = Math.round(r.left + r.width / 2);
+            const cy = Math.round(r.top + r.height / 2);
+            try {{
+              const opts = {{ bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy }};
+              el.dispatchEvent(new MouseEvent('mousedown', opts));
+              el.dispatchEvent(new MouseEvent('mouseup', opts));
+              if (typeof el.click === 'function') {{
+                el.click();
+              }} else {{
+                el.dispatchEvent(new MouseEvent('click', opts));
+              }}
+            }} catch (e) {{
+              try {{ el.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true }})); }} catch (err) {{}}
+            }}
+            return {{
+              clicked: true,
+              via,
+              text: (el.innerText || el.title || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ').slice(0, 60),
+              rect: {{ x: cx, y: cy }},
+            }};
           }};
 
           // 策略 1：自定义选择器
-          if (customSel) {{
+          if (customSel && !shouldSkip('custom_selector')) {{
             const el = document.querySelector(customSel);
             const r = tryClick(el, 'custom_selector');
             if (r) return r;
           }}
 
-          // 策略 2：雨课堂/常见网课顶部或角落的 `>` 翻页箭头按钮
-          const arrowSelectors = [
-            '[class*="next-unit"]',
-            '[class*="nextUnit"]',
-            '[class*="next-leaf"]',
-            '[class*="nextLeaf"]',
-            '[class*="next-btn"]',
-            '[class*="nextBtn"]',
-            '.el-icon-arrow-right',
-            'button[title*="下一"]',
-            'span[title*="下一"]',
-            'a[title*="下一"]',
-            '[aria-label*="下一"]',
-          ];
-          for (const sel of arrowSelectors) {{
-            const nodes = Array.from(document.querySelectorAll(sel));
-            for (const node of nodes) {{
-              const rect = node.getBoundingClientRect();
-              // 避免点到左侧目录的折叠箭头：优先右侧主内容区（x > 240）
-              if (rect.left > 240 && rect.top < 260) {{
-                const target = node.closest('button, a, span, div') || node;
-                const r = tryClick(target, 'top_next_arrow:' + sel);
-                if (r) return r;
+          // 策略 2：雨课堂/常见网课顶部或角落明确命名的 `>` 翻页箭头按钮
+          if (!shouldSkip('top_next_arrow')) {{
+            const arrowSelectors = [
+              '[class*="next-unit"]',
+              '[class*="nextUnit"]',
+              '[class*="next-leaf"]',
+              '[class*="nextLeaf"]',
+              '[class*="next-btn"]',
+              '[class*="nextBtn"]',
+              '.el-icon-arrow-right',
+              'button[title*="下一"]',
+              'span[title*="下一"]',
+              'a[title*="下一"]',
+              'div[title*="下一"]',
+              '[aria-label*="下一"]',
+            ];
+            for (const sel of arrowSelectors) {{
+              const nodes = Array.from(document.querySelectorAll(sel));
+              for (const node of nodes) {{
+                if (isInsidePlayer(node)) continue;
+                const rect = node.getBoundingClientRect();
+                if (rect.left > 240 && rect.top < 260) {{
+                  const target = node.closest('button, a, [role="button"], span, div') || node;
+                  const r = tryClick(target, 'top_next_arrow');
+                  if (r) return r;
+                }}
               }}
             }}
           }}
 
-          // 策略 2.5：雨课堂顶部右侧紧邻“详情/完成度”的一对 < > 翻页图标按钮（严格父子去重，绝不误点左箭头）
-          const rawIcons = Array.from(document.querySelectorAll('button, span, i, svg, a')).filter(el => {{
-            if (!isVisible(el)) return false;
-            const rect = el.getBoundingClientRect();
-            if (rect.top < 40 || rect.top > 220 || rect.left < window.innerWidth * 0.72) return false;
-            if (rect.width > 48 || rect.height > 48 || rect.width < 10 || rect.height < 10) return false;
-            const txt = (el.innerText || '').trim();
-            return txt === '' || txt === '>' || txt === '›' || txt === '❯' || txt === '<' || txt === '‹';
-          }});
-          // 父子嵌套去重：只保留最外层图标容器，避免 <span><svg> 自配成对
-          const topRightIcons = rawIcons.filter(el => !rawIcons.some(other => other !== el && other.contains(el)));
-          if (topRightIcons.length >= 2) {{
-            topRightIcons.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-            for (let i = topRightIcons.length - 1; i >= 1; i--) {{
-              const rightBtn = topRightIcons[i];
-              const leftBtn = topRightIcons[i - 1];
-              const r1 = leftBtn.getBoundingClientRect();
-              const r2 = rightBtn.getBoundingClientRect();
-              // 必须水平相邻且不重叠
-              if (Math.abs(r1.top - r2.top) < 12 && r2.left >= r1.right - 2 && (r2.left - r1.right) < 48) {{
-                const target = rightBtn.closest('button, a, span') || rightBtn;
-                // 若最右侧的 > 按钮已禁用，直接停止本策略，绝不继续往左误点 < 按钮
-                if (isDisabled(target)) break;
-                const r = tryClick(target, 'top_right_pager_pair');
-                if (r) return r;
+          // 策略 2.5：雨课堂顶部右侧紧邻“详情/完成度”的一对 < > 翻页图标按钮（支持 div/button/span/i/svg/a，严格父子去重）
+          if (!shouldSkip('top_right_pager_pair')) {{
+            const minLeft = Math.max(300, window.innerWidth * 0.55);
+            const rawIcons = Array.from(document.querySelectorAll('button, div, span, i, svg, a')).filter(el => {{
+              if (!isVisible(el) || isInsidePlayer(el)) return false;
+              const rect = el.getBoundingClientRect();
+              if (rect.top < 40 || rect.top > 240 || rect.left < minLeft) return false;
+              if (rect.width > 52 || rect.height > 52 || rect.width < 10 || rect.height < 10) return false;
+              const txt = (el.innerText || '').trim();
+              if (!(txt === '' || txt === '>' || txt === '›' || txt === '❯' || txt === '<' || txt === '‹')) return false;
+              // 必须是空纯图标容器（含 svg/i 或单箭头字符），排除空白布局 div
+              if (txt === '' && !el.querySelector('svg, i, path') && el.tagName !== 'SVG' && el.tagName !== 'I') return false;
+              return true;
+            }});
+            const topRightIcons = rawIcons.filter(el => !rawIcons.some(other => other !== el && other.contains(el)));
+            if (topRightIcons.length >= 2) {{
+              topRightIcons.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+              for (let i = topRightIcons.length - 1; i >= 1; i--) {{
+                const rightBtn = topRightIcons[i];
+                const leftBtn = topRightIcons[i - 1];
+                const r1 = leftBtn.getBoundingClientRect();
+                const r2 = rightBtn.getBoundingClientRect();
+                if (Math.abs(r1.top - r2.top) < 16 && r2.left >= r1.right - 2 && (r2.left - r1.right) < 56) {{
+                  const target = resolveClickable(rightBtn);
+                  if (isDisabled(target)) break;
+                  const r = tryClick(target, 'top_right_pager_pair');
+                  if (r) return r;
+                  break;
+                }}
+              }}
+            }}
+          }}
+
+          // 策略 3：左侧课程目录扁平遍历（支持 class/aria/背景色含父级/当前小节标题文本 四重定位，完美跨章节！）
+          if (!shouldSkip('sidebar_flat_next')) {{
+            // 先提取当前页面主标题用于文本匹配兜底
+            let pageUnitTitle = '';
+            const ignoreTitles = new Set(['目录', '讨论区', '课程', '学习空间', '详情']);
+            const headingNodes = Array.from(document.querySelectorAll(
+              '.title-fl, .leaf-title, .course-title, [class*="header"] h1, [class*="header"] h2, main h1, main h2, [class*="title"]'
+            ));
+            for (const h of headingNodes) {{
+              if (!isVisible(h)) continue;
+              const hr = h.getBoundingClientRect();
+              if (hr.left < 240 || hr.top > 240) continue;
+              const t = (h.innerText || '').trim().split('\\n')[0].trim();
+              if (t && t.length >= 3 && t.length <= 80 && !ignoreTitles.has(t)) {{
+                pageUnitTitle = t.replace(/^(视频|作业|测验|图文|课堂|讨论|习题)\\s*/, '').trim();
                 break;
               }}
             }}
-          }}
 
-          // 策略 3：左侧课程目录扁平遍历（完美支持跨章节！）
-          const leafCandidates = Array.from(document.querySelectorAll(
-            '[class*="leaf"], [class*="unit"], [class*="catalog"] li, [class*="menu"] li, aside [class*="item"], nav [class*="item"]'
-          )).filter(el => {{
-            if (!isVisible(el)) return false;
-            const rect = el.getBoundingClientRect();
-            if (rect.left > 380 || rect.height < 22 || rect.height > 90) return false;
-            const txt = (el.innerText || '').trim();
-            if (!txt || txt.length > 120) return false;
-            // 仅保留学习单元项（如含 视频/作业/图文/讨论/测验/课堂 或本身是叶子节点）
-            return /^(视频|作业|测验|图文|课堂|讨论|习题)/.test(txt) || !el.querySelector('ul, ol');
-          }});
-
-          // 去重（去掉父子嵌套中的外层容器）
-          const leaves = leafCandidates.filter(el => !leafCandidates.some(other => other !== el && el.contains(other)));
-          if (leaves.length >= 2) {{
-            let activeIdx = leaves.findIndex(el => {{
-              const cls = getCls(el);
-              const bg = window.getComputedStyle(el).backgroundColor || '';
-              return /active|selected|current|playing|checked/i.test(cls)
-                || el.getAttribute('aria-current') === 'true'
-                || /rgb\\(\\s*(2[0-9]|3[0-9]|4[0-9]|5[0-9]|6[0-9])\\s*,\\s*(10[0-9]|11[0-9]|12[0-9]|13[0-9]|14[0-9])\\s*,\\s*(2[0-5][0-9])/.test(bg);
+            const rawSidebarNodes = Array.from(document.querySelectorAll(
+              '[class*="leaf"], [class*="unit"], [class*="catalog"] li, [class*="menu"] li, [class*="tree"] [class*="node"], [class*="chapter"] li, [class*="section"] li, aside li, aside div, nav li, nav div'
+            )).filter(el => {{
+              if (!isVisible(el)) return false;
+              const rect = el.getBoundingClientRect();
+              if (rect.left > 420 || rect.width < 80 || rect.width > 420 || rect.height < 22 || rect.height > 96) return false;
+              const txt = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+              if (!txt || txt.length < 3 || txt.length > 120) return false;
+              if (txt.includes('搜索学习单元') || txt.startsWith('完成度')) return false;
+              return /^(视频|作业|测验|图文|课堂|讨论|习题|课件|章节)\\b/.test(txt)
+                || /^(视频|作业|测验|图文|课堂|讨论|习题)/.test(txt)
+                || (Boolean(el.closest('[class*="catalog"], [class*="sidebar"], [class*="menu"], [class*="tree"], aside, nav')) && !el.querySelector('ul, ol'));
             }});
-            if (activeIdx >= 0 && activeIdx + 1 < leaves.length) {{
-              const r = tryClick(leaves[activeIdx + 1], 'sidebar_flat_next');
-              if (r) return r;
+
+            // 仅保留最内层目录项，避免父容器重复进入列表
+            const leaves = rawSidebarNodes.filter(el => !rawSidebarNodes.some(other => other !== el && el.contains(other)));
+            leaves.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+
+            const isBlueHighlight = (el) => {{
+              let cur = el;
+              for (let depth = 0; depth < 3 && cur; depth++) {{
+                const cr = cur.getBoundingClientRect();
+                if (cr.width >= 120) {{
+                  const bg = window.getComputedStyle(cur).backgroundColor || '';
+                  const m = bg.match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/);
+                  if (m) {{
+                    const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]), a = m[4] === undefined ? 1 : Number(m[4]);
+                    if (a > 0.2 && b >= 180 && b - r >= 40) return true;
+                  }}
+                }}
+                cur = cur.parentElement;
+              }}
+              return false;
+            }};
+
+            if (leaves.length >= 2) {{
+              // 优先级 1：明确 active/selected/current/playing 类名或 aria-current
+              let activeIdx = leaves.findIndex(el => {{
+                let cur = el;
+                for (let d = 0; d < 3 && cur; d++) {{
+                  const cls = getCls(cur);
+                  if (/active|selected|current|playing|is-current/i.test(cls) || cur.getAttribute('aria-current') === 'true') {{
+                    return true;
+                  }}
+                  cur = cur.parentElement;
+                }}
+                return false;
+              }});
+
+              // 优先级 2：当前页面小节标题精准文本匹配（最不受皮肤/主题色影响）
+              if (activeIdx < 0 && pageUnitTitle) {{
+                const normPage = pageUnitTitle.replace(/\\s+/g, '');
+                activeIdx = leaves.findIndex(el => {{
+                  const normTxt = (el.innerText || '').replace(/^(视频|作业|测验|图文|课堂|讨论|习题)\\s*/, '').replace(/\\s+/g, '');
+                  return normTxt && (normTxt.includes(normPage) || normPage.includes(normTxt));
+                }});
+              }}
+
+              // 优先级 3：整行蓝色高亮背景兜底（要求宽度 >= 120px，避免误判小徽章）
+              if (activeIdx < 0) {{
+                activeIdx = leaves.findIndex(el => isBlueHighlight(el));
+              }}
+
+              if (activeIdx >= 0 && activeIdx + 1 < leaves.length) {{
+                const r = tryClick(leaves[activeIdx + 1], 'sidebar_flat_next');
+                if (r) return r;
+              }}
             }}
           }}
 
           // 策略 4：通用“下一节/下一集/Next”文字按钮
-          const keywords = ['下一节', '下一集', '下一讲', '下一章', '下一个', '继续学习', '下节', 'Next'];
-          const btns = Array.from(document.querySelectorAll('button, a, [role="button"], .next, [class*="next"], [class*="Next"]'));
-          for (const el of btns) {{
-            const txt = ((el.innerText || '') + ' ' + (el.title || '') + ' ' + (el.getAttribute('aria-label') || '')).trim();
-            if (keywords.some(k => txt.includes(k))) {{
-              const r = tryClick(el, 'keyword_match');
-              if (r) return r;
+          if (!shouldSkip('keyword_match')) {{
+            const keywords = ['下一节', '下一集', '下一讲', '下一章', '下一个', '继续学习', '下节', 'Next'];
+            const btns = Array.from(document.querySelectorAll('button, a, [role="button"], .next, [class*="next"], [class*="Next"]'));
+            for (const el of btns) {{
+              if (isInsidePlayer(el)) continue;
+              const txt = ((el.innerText || '') + ' ' + (el.title || '') + ' ' + (el.getAttribute('aria-label') || '')).trim();
+              if (keywords.some(k => txt.includes(k))) {{
+                const r = tryClick(el, 'keyword_match');
+                if (r) return r;
+              }}
             }}
           }}
 
-          // 策略 5：同级下一个元素兜底
-          const active = document.querySelector('.active, .current, .selected, [class*="active"], [class*="playing"]');
-          if (active && active.nextElementSibling) {{
-            const r = tryClick(active.nextElementSibling, 'active_next_sibling');
-            if (r) return r;
+          // 策略 5：仅限目录/播放列表容器内的 active 下一兄弟兜底（绝不误点正文区的知识导引/讨论区标签）
+          if (!shouldSkip('playlist_next_sibling')) {{
+            const containers = Array.from(document.querySelectorAll(
+              'aside, nav, [class*="catalog"], [class*="sidebar"], [class*="chapter"], [class*="playlist"], [class*="menu"], [class*="tree"]'
+            ));
+            for (const box of containers) {{
+              const active = box.querySelector('.active, .current, .selected, [class*="active"], [class*="playing"]');
+              if (active && active.nextElementSibling) {{
+                const r = tryClick(active.nextElementSibling, 'playlist_next_sibling');
+                if (r) return r;
+              }}
+            }}
           }}
 
           return {{ clicked: false, reason: '未找到可点击的下一节按钮或下一章节目录项' }};

@@ -385,6 +385,8 @@ class CourseSkipEngine:
                         self.log(f"已自动导出刷课复盘报告：{rp}")
                 self.log("刷课任务已手动停止。")
             try:
+                if hasattr(self.web_backend, "set_keepalive_active"):
+                    self.web_backend.set_keepalive_active(False)
                 self.web_backend.disconnect()
             except Exception:
                 pass
@@ -553,6 +555,8 @@ class CourseSkipEngine:
             time.sleep(1.2)
             self.state = "RUNNING"
             self.tracker.resume()
+            if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
+                self.web_backend.set_keepalive_active(True)
             return {
                 "ok": True,
                 "submitted_options": selected,
@@ -563,11 +567,63 @@ class CourseSkipEngine:
     def control(self, action: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         payload = payload or {}
         act = str(action or "").strip().lower()
+        # stop 与 next_video 涉及线程 join 或页面切集等待，必须在锁外执行避免与 _loop 互锁
+        if act == "stop":
+            self.stop(silent=False)
+            return {"ok": True, "message": "已停止刷课", "status": self.status_snapshot()}
+
+        if act == "next_video":
+            with self._lock:
+                prev = self.tracker.clear_previous()
+                mode = self.mode
+                st = self.state
+            self.log(f"手动切换下一节（已删除上一个时长记录：{prev}s）")
+            if mode == "web":
+                before_id = self._current_web_identity()
+                tried: List[str] = []
+                ok_next = False
+                for attempt in range(4):
+                    res = self._switch_next_video_detail(skip_strategies=tried)
+                    if not res.get("clicked"):
+                        break
+                    via = str(res.get("via") or f"strategy_{attempt}")
+                    if via in tried:
+                        break
+                    self.log(f"手动切集尝试（策略={via}，目标={res.get('text') or '图标按钮'}）")
+                    if self._wait_web_switched(before_id, wait_steps=3):
+                        ok_next = True
+                        break
+                    rect = res.get("rect")
+                    if isinstance(rect, dict) and hasattr(self.web_backend, "dispatch_mouse_click"):
+                        cx, cy = rect.get("x", 0), rect.get("y", 0)
+                        if cx and cy:
+                            self.web_backend.dispatch_mouse_click(cx, cy)
+                            if self._wait_web_switched(before_id, wait_steps=3):
+                                ok_next = True
+                                break
+                    tried.append(via)
+                if ok_next and hasattr(self.web_backend, "ensure_playing"):
+                    try:
+                        self.web_backend.ensure_playing()
+                    except Exception:
+                        pass
+            else:
+                ok_next = self._switch_next_video()
+            if ok_next and st in ("STOPPED", "PAUSED", "COMPLETED"):
+                self.log("提示：当前处于停止/暂停状态，仅执行了单次切集。")
+            return {
+                "ok": ok_next,
+                "message": "已切换到下一个视频" if ok_next else "未找到下一个视频或点击后页面未切换",
+                "status": self.status_snapshot(),
+            }
+
         with self._lock:
             if act == "pause":
                 if self.state == "RUNNING":
                     self.state = "PAUSED"
                     self.tracker.pause()
+                    if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
+                        self.web_backend.set_keepalive_active(False)
                     self.log("已暂停刷课与视频计时。")
                 return {"ok": True, "message": "已暂停", "status": self.status_snapshot()}
 
@@ -576,24 +632,10 @@ class CourseSkipEngine:
                     self.state = "RUNNING"
                     self.pending_quiz = None
                     self.tracker.resume()
+                    if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
+                        self.web_backend.set_keepalive_active(True)
                     self.log("已恢复刷课与视频计时。")
                 return {"ok": True, "message": "已恢复", "status": self.status_snapshot()}
-
-            if act == "stop":
-                self.stop(silent=False)
-                return {"ok": True, "message": "已停止刷课", "status": self.status_snapshot()}
-
-            if act == "next_video":
-                prev = self.tracker.clear_previous()
-                self.log(f"手动切换下一节（已删除上一个时长记录：{prev}s）")
-                ok_next = self._switch_next_video()
-                if ok_next and self.state in ("STOPPED", "PAUSED", "COMPLETED"):
-                    self.log("提示：当前处于停止/暂停状态，仅执行了单次切集。")
-                return {
-                    "ok": ok_next,
-                    "message": "已切换到下一个视频" if ok_next else "未找到下一个视频",
-                    "status": self.status_snapshot(),
-                }
 
             if act == "set_check_mode":
                 self.check_mode = bool(payload.get("value", not self.check_mode))
@@ -634,6 +676,8 @@ class CourseSkipEngine:
                 self.pending_quiz = None
                 self.state = "RUNNING"
                 self.tracker.resume()
+                if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
+                    self.web_backend.set_keepalive_active(True)
                 self.log("用户已确认人工处理完成，继续自动刷课。")
                 return {"ok": True, "message": "已继续刷课", "status": self.status_snapshot()}
 
@@ -652,6 +696,8 @@ class CourseSkipEngine:
             self.state = "PAUSED_NEED_USER"
             self.last_error = message
             self.tracker.pause()
+            if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
+                self.web_backend.set_keepalive_active(False)
             self.log(f"异常暂停：{message}")
         if self.enable_alerts:
             self.notifier.notify_error("dsh-courseskip 刷课异常", message)
@@ -694,18 +740,22 @@ class CourseSkipEngine:
             self.notifier.notify_completed("dsh-courseskip 刷课完成", summary)
         self._push_event("completed", {"message": summary, "report_path": self.last_report_path})
 
-    def _switch_next_video(self) -> bool:
+    def _switch_next_video_detail(self, skip_strategies: Optional[List[str]] = None) -> Dict[str, Any]:
         try:
             if self.mode == "web":
-                res = self.web_backend.click_next_video(self.next_button_selector)
-                return bool(res.get("clicked"))
+                try:
+                    return self.web_backend.click_next_video(self.next_button_selector, skip_strategies=skip_strategies) or {}
+                except TypeError:
+                    return self.web_backend.click_next_video(self.next_button_selector) or {}
             if self.mode == "desktop":
-                res = self.desktop_backend.next_video(self.next_button_point, self.next_shortcut)
-                return bool(res.get("clicked"))
-            return False
+                return self.desktop_backend.next_video(self.next_button_point, self.next_shortcut) or {}
+            return {"clicked": False}
         except Exception as e:
             self.log(f"切换下一个视频失败：{e}")
-            return False
+            return {"clicked": False, "error": str(e)}
+
+    def _switch_next_video(self) -> bool:
+        return bool(self._switch_next_video_detail().get("clicked"))
 
     def _current_web_identity(self) -> Tuple[str, str, str]:
         try:
@@ -719,10 +769,34 @@ class CourseSkipEngine:
         except Exception:
             return ("", "", "")
 
+    def _wait_web_switched(self, before_id: Tuple[str, str, str], wait_steps: int = 6) -> bool:
+        for _ in range(wait_steps):
+            if self._stop_flag.is_set():
+                return False
+            time.sleep(0.5)
+            try:
+                probed = self.web_backend.probe_state(auto_mute=self.auto_mute) or {}
+            except Exception:
+                probed = {}
+            video = probed.get("video") or {}
+            after_id = (
+                str(probed.get("url") or ""),
+                str(video.get("src") or ""),
+                str(probed.get("title") or ""),
+            )
+            if after_id != before_id:
+                return True
+            # 兼容同 URL/同 blob src 内部切换流：视频从结尾回落到开头且未结束
+            cur_t = float(video.get("currentTime") or 0.0)
+            dur = float(video.get("duration") or 0.0)
+            if video.get("found") and dur > 5.0 and not video.get("ended") and cur_t < 4.0:
+                return True
+        return False
+
     def _handle_video_finished(self) -> None:
         """
         核心策略 1：计时结束后延迟 1~2 秒 -> 删除上一个记录的时长 -> 切换下一个视频。
-        带切集结果校验：防止切集按钮点空时对同一已播完视频反复计数。
+        带多策略渐进切换、CDP 硬件级点击兜底与页面切换结果校验，防止切集点空或重复计数。
         """
         delay = self.post_video_delay_sec
         self.log(f"当前视频计时结束，等待 {delay:.1f} 秒后清除时长记录并切换下一集...")
@@ -740,6 +814,84 @@ class CourseSkipEngine:
                 self._trigger_completed()
                 return
 
+        if self.mode == "web":
+            tried_strategies: List[str] = []
+            any_clicked = False
+            switched_ok = False
+
+            for attempt in range(4):
+                if self._stop_flag.is_set():
+                    return
+                res = self._switch_next_video_detail(skip_strategies=tried_strategies)
+                if not res.get("clicked"):
+                    if attempt == 0 and not tried_strategies:
+                        self.log("未立即找到下一集按钮，等待 2 秒后重试...")
+                        if self._stop_flag.wait(timeout=2.0):
+                            return
+                        continue
+                    break
+
+                via = str(res.get("via") or f"strategy_{attempt}")
+                if via in tried_strategies:
+                    break
+                any_clicked = True
+                txt = str(res.get("text") or "")
+                self.log(f"已触发切集尝试（策略={via}，目标={txt or '图标按钮'}），校验页面切换...")
+
+                if self._wait_web_switched(before_id, wait_steps=4):
+                    switched_ok = True
+                    break
+
+                # DOM .click() 未触发切换时，若拿到元素坐标则补发一次 CDP 真实硬件鼠标点击
+                rect = res.get("rect")
+                if isinstance(rect, dict) and hasattr(self.web_backend, "dispatch_mouse_click"):
+                    cx, cy = rect.get("x", 0), rect.get("y", 0)
+                    if cx and cy:
+                        self.log(f"DOM 点击未引发切换，补发 CDP 真实坐标点击 ({cx}, {cy})...")
+                        self.web_backend.dispatch_mouse_click(cx, cy)
+                        if self._wait_web_switched(before_id, wait_steps=3):
+                            switched_ok = True
+                            break
+
+                # 该策略未能切换，记录并顺位尝试下一种切集策略
+                tried_strategies.append(via)
+                self.log(f"策略 {via} 点击后页面未变化，自动尝试下一种切集策略...")
+
+            if switched_ok:
+                self.log("已确认切换到下一集，主动确保新视频起播与最小化保活...")
+                try:
+                    if hasattr(self.web_backend, "enable_background_keepalive"):
+                        self.web_backend.enable_background_keepalive(active=True)
+                    if hasattr(self.web_backend, "ensure_playing"):
+                        self.web_backend.ensure_playing()
+                except Exception:
+                    pass
+                return
+
+            if not any_clicked:
+                has_unfinished = False
+                try:
+                    probed_end = self.web_backend.probe_state() or {}
+                    has_unfinished = bool(probed_end.get("has_unfinished_hint"))
+                except Exception:
+                    pass
+                if has_unfinished:
+                    self._trigger_exception(
+                        "页面显示课程尚未 100% 完成，但未找到下一集按钮（可能下一章节被折叠或需手动切换），已暂停并提醒。"
+                    )
+                else:
+                    self._trigger_completed()
+                return
+
+            # 所有候选策略点击后页面均未变化：回滚本次虚增计数并提醒用户
+            with self._lock:
+                self.videos_completed = max(0, self.videos_completed - 1)
+            self._trigger_exception(
+                f"已依次尝试 {len(tried_strategies)} 种切集策略（{', '.join(tried_strategies)}），但页面均未切换，已暂停以防重复计数。"
+            )
+            return
+
+        # 桌面端切集逻辑
         switched = False
         for attempt in range(3):
             if self._stop_flag.is_set():
@@ -753,46 +905,12 @@ class CourseSkipEngine:
                     return
 
         if not switched:
-            # 二次核对页面是否仍有未完成课程：避免切集偶发失败被误判为“全部刷完”
-            has_unfinished = False
-            if self.mode == "web":
-                try:
-                    probed_end = self.web_backend.probe_state() or {}
-                    has_unfinished = bool(probed_end.get("has_unfinished_hint"))
-                except Exception:
-                    pass
-            if has_unfinished:
-                self._trigger_exception(
-                    "页面显示课程尚未 100% 完成，但连续 3 次未找到下一集按钮（可能下一章节被折叠或需手动切换），已暂停并提醒。"
-                )
-            else:
-                self._trigger_completed()
+            self._trigger_completed()
             return
 
-        self.log("已触发切换下一个视频，等待新视频加载并校验页面切换...")
-        if self.mode == "web":
-            # 最多等待 4 秒确认 URL / 视频源 / 标题发生变化
-            changed = False
-            for _ in range(8):
-                if self._stop_flag.is_set():
-                    return
-                time.sleep(0.5)
-                after_id = self._current_web_identity()
-                if after_id != before_id:
-                    changed = True
-                    break
-            if not changed:
-                # 回滚本次未实际切走的虚增计数，并提醒用户
-                with self._lock:
-                    self.videos_completed = max(0, self.videos_completed - 1)
-                self._trigger_exception(
-                    "点击下一集后页面未发生切换（可能已是最后一节或需要自定义下一集选择器），已暂停以防重复计数。"
-                )
-                return
-        else:
-            # 桌面端切集后等待新视频加载，由 _loop() 统一检测 not has_timer 并发送唯一一次 need_duration 截图
-            if self._stop_flag.wait(timeout=2.0):
-                return
+        self.log("已触发切换下一个视频，等待新视频加载...")
+        if self._stop_flag.wait(timeout=2.0):
+            return
 
     def _loop(self) -> None:
         need_duration_notified = False
@@ -841,6 +959,8 @@ class CourseSkipEngine:
                         with self._lock:
                             self.state = "WAITING_QUIZ"
                             self.tracker.pause()
+                        if hasattr(self.web_backend, "set_keepalive_active"):
+                            self.web_backend.set_keepalive_active(False)
                         shot_path = self._next_shot_path("quiz")
                         shot = self.web_backend.capture_screenshot(shot_path)
                         with self._lock:
