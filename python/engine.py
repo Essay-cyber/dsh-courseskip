@@ -19,9 +19,10 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from notifier import Notifier
+from notifier import Notifier, PowerGuard
 from profiles import (
     ProfileStore,
+    QuizCacheStore,
     ReportWriter,
     build_diagnostic_report,
     check_latest_github_version_async,
@@ -117,6 +118,10 @@ class CourseSkipEngine:
         self.quiet_mode: bool = bool(cfg.get("quietMode", False))
         self.skip_speech_tasks: bool = bool(cfg.get("skipSpeechTasks", True))
         self.retry_with_correct_answer: bool = bool(cfg.get("retryWithCorrectAnswer", False))
+        self.text_first_quiz: bool = bool(cfg.get("textFirstQuiz", True))
+        self.playback_rate: float = max(0.5, min(2.0, float(cfg.get("playbackRate", 1.0))))
+        self.prevent_sleep: bool = bool(cfg.get("preventSleep", True))
+        self.after_finish_action: str = str(cfg.get("afterFinishAction", "none")).lower()
         self.cdp_port: int = int(cfg.get("cdpPort", 9222))
 
         self.plugin_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -125,7 +130,9 @@ class CourseSkipEngine:
 
         self.notifier = Notifier(state_dir=state_dir)
         self.notifier.quiet_mode = self.quiet_mode
+        self.power_guard = PowerGuard()
         self.profile_store = ProfileStore(state_dir=state_dir)
+        self.quiz_cache = QuizCacheStore(state_dir=state_dir)
         self.report_writer = ReportWriter(state_dir=state_dir)
         self.web_backend = WebCDPBackend(cdp_port=self.cdp_port)
         self.desktop_backend = Win32DesktopBackend()
@@ -151,6 +158,7 @@ class CourseSkipEngine:
         self.quizzes_answered: int = 0
         self.quizzes_corrected: int = 0
         self.speech_skipped_count: int = 0
+        self.cache_hits: int = 0
         self.last_error: str = ""
         self.pending_quiz: Optional[Dict[str, Any]] = None
         self._last_answered_sig: str = ""
@@ -179,6 +187,8 @@ class CourseSkipEngine:
                 "post_video_delay_sec": self.post_video_delay_sec,
                 "auto_mute": self.auto_mute,
                 "quiet_mode": self.quiet_mode,
+                "text_first_quiz": self.text_first_quiz,
+                "prevent_sleep": self.prevent_sleep,
                 "next_button_selector": self.next_button_selector,
                 "next_button_point": list(self.next_button_point) if self.next_button_point else None,
                 "next_shortcut": self.next_shortcut,
@@ -248,8 +258,16 @@ class CourseSkipEngine:
                 "quizzes_answered": self.quizzes_answered,
                 "quizzes_corrected": self.quizzes_corrected,
                 "speech_skipped_count": self.speech_skipped_count,
+                "cache_hits": self.cache_hits,
+                "cache_size": self.quiz_cache.count(),
                 "skip_speech_tasks": self.skip_speech_tasks,
                 "retry_with_correct_answer": self.retry_with_correct_answer,
+                "text_first_quiz": self.text_first_quiz,
+                "playback_rate": self.playback_rate,
+                "prevent_sleep": self.prevent_sleep,
+                "max_videos": self.max_videos,
+                "after_finish_action": self.after_finish_action,
+                "reports_dir": self.report_writer.report_dir,
                 "last_error": self.last_error,
                 "duration_tracker": self.tracker.to_dict(),
                 "pending_quiz": self.pending_quiz,
@@ -295,6 +313,7 @@ class CourseSkipEngine:
             self.quizzes_answered = 0
             self.quizzes_corrected = 0
             self.speech_skipped_count = 0
+            self.cache_hits = 0
             self.last_error = ""
             self.pending_quiz = None
             self._last_answered_sig = ""
@@ -345,6 +364,10 @@ class CourseSkipEngine:
                 if "quiet_mode" not in opts and "quiet_mode" in saved:
                     self.quiet_mode = bool(saved["quiet_mode"])
                     self.notifier.quiet_mode = self.quiet_mode
+                if "text_first_quiz" not in opts and "text_first_quiz" in saved:
+                    self.text_first_quiz = bool(saved["text_first_quiz"])
+                if "prevent_sleep" not in opts and "prevent_sleep" in saved:
+                    self.prevent_sleep = bool(saved["prevent_sleep"])
                 if not self.next_button_selector and saved.get("next_button_selector"):
                     self.next_button_selector = str(saved["next_button_selector"])
                 if self.next_button_point is None and isinstance(saved.get("next_button_point"), list) and len(saved["next_button_point"]) == 2:
@@ -361,6 +384,22 @@ class CourseSkipEngine:
                 self.skip_speech_tasks = bool(opts["skip_speech_tasks"])
             if "retry_with_correct_answer" in opts:
                 self.retry_with_correct_answer = bool(opts["retry_with_correct_answer"])
+            if "text_first_quiz" in opts:
+                self.text_first_quiz = bool(opts["text_first_quiz"])
+            if "playback_rate" in opts and opts["playback_rate"] is not None:
+                self.playback_rate = max(0.5, min(2.0, float(opts["playback_rate"])))
+            if "prevent_sleep" in opts:
+                self.prevent_sleep = bool(opts["prevent_sleep"])
+            if "after_finish_action" in opts:
+                act_after = str(opts["after_finish_action"] or "none").strip().lower()
+                self.after_finish_action = act_after if act_after in ("none", "lock", "sleep") else "none"
+            if self.prevent_sleep:
+                self.power_guard.enable_prevent_sleep()
+            if self.mode == "web" and hasattr(self.web_backend, "set_playback_rate") and abs(self.playback_rate - 1.0) > 0.02:
+                try:
+                    self.web_backend.set_playback_rate(self.playback_rate)
+                except Exception:
+                    pass
             if self.mode == "web" and hasattr(self.web_backend, "set_force_mute"):
                 try:
                     self.web_backend.set_force_mute(self.auto_mute)
@@ -416,6 +455,7 @@ class CourseSkipEngine:
                         self.log(f"已自动导出刷课复盘报告：{rp}")
                 self.log("刷课任务已手动停止。")
             try:
+                self.power_guard.disable_prevent_sleep()
                 if hasattr(self.web_backend, "set_keepalive_active"):
                     self.web_backend.set_keepalive_active(False)
                 self.web_backend.disconnect()
@@ -585,6 +625,7 @@ class CourseSkipEngine:
                                         f"{self_check_notes} | " if self_check_notes else ""
                                     ) + "已按系统批改给出的正确答案自动重做并修改提交"
                                     self.log("[试做纠错] 已按系统正确答案修改并重新提交完成！")
+                                    self.notifier.notify_toast("dsh-courseskip 试做纠错成功", "已按系统给出的正确答案自动重做并提交。")
                                 else:
                                     self.log("[试做纠错] 重做后自动填入系统答案未完全命中，保留当前状态。")
                         else:
@@ -656,6 +697,15 @@ class CourseSkipEngine:
             )
             self._last_answered_sig = str(pq.get("quiz_sig") or pq.get("summary") or "")[:120]
             self._last_answered_at = time.monotonic()
+            # 写入本地题库缓存（下次遇到同题 0 Token 秒答）
+            raw_q_text = str((pq.get("quiz_context") or {}).get("text_preview") or pq.get("summary") or "")
+            if raw_q_text and (selected or text_answer):
+                self.quiz_cache.save(
+                    question_text=raw_q_text,
+                    selected_options=selected,
+                    text_answer=text_answer,
+                    source="unipus_corrected" if corrected else "deepseek",
+                )
             self.pending_quiz = None
 
         # 给页面留出 1.2 秒动画/关闭弹窗时间（锁外等待），避免刚提交完又把同一题检测一遍
@@ -730,6 +780,7 @@ class CourseSkipEngine:
                 if self.state == "RUNNING":
                     self.state = "PAUSED"
                     self.tracker.pause()
+                    self.power_guard.disable_prevent_sleep()
                     if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
                         self.web_backend.set_keepalive_active(False)
                     self.log("已暂停刷课与视频计时。")
@@ -740,6 +791,8 @@ class CourseSkipEngine:
                     self.state = "RUNNING"
                     self.pending_quiz = None
                     self.tracker.resume()
+                    if self.prevent_sleep:
+                        self.power_guard.enable_prevent_sleep()
                     if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
                         self.web_backend.set_keepalive_active(True)
                     self.log("已恢复刷课与视频计时。")
@@ -789,10 +842,98 @@ class CourseSkipEngine:
                 self.pending_quiz = None
                 self.state = "RUNNING"
                 self.tracker.resume()
+                if self.prevent_sleep:
+                    self.power_guard.enable_prevent_sleep()
                 if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
                     self.web_backend.set_keepalive_active(True)
                 self.log("用户已确认人工处理完成，继续自动刷课。")
                 return {"ok": True, "message": "已继续刷课", "status": self.status_snapshot()}
+
+            if act == "set_playback_rate":
+                rate = max(0.5, min(2.0, float(payload.get("rate", 1.0))))
+                self.playback_rate = round(rate, 2)
+                if self.mode == "web" and hasattr(self.web_backend, "set_playback_rate"):
+                    try:
+                        self.web_backend.set_playback_rate(self.playback_rate)
+                    except Exception:
+                        pass
+                self.log(f"网页播放倍速已设为 {self.playback_rate:.2f}x")
+                return {"ok": True, "message": f"倍速={self.playback_rate:.2f}x", "status": self.status_snapshot()}
+
+            if act == "set_text_first_quiz":
+                self.text_first_quiz = bool(payload.get("value", not self.text_first_quiz))
+                self._save_current_profile()
+                self.log(f"纯文本优先省流答题已{'开启' if self.text_first_quiz else '关闭'}")
+                return {"ok": True, "message": f"纯文本省流={'开' if self.text_first_quiz else '关'}", "status": self.status_snapshot()}
+
+            if act == "set_prevent_sleep":
+                self.prevent_sleep = bool(payload.get("value", not self.prevent_sleep))
+                self._save_current_profile()
+                if self.prevent_sleep and self.state == "RUNNING":
+                    self.power_guard.enable_prevent_sleep()
+                else:
+                    self.power_guard.disable_prevent_sleep()
+                self.log(f"防电脑自动睡眠锁已{'开启' if self.prevent_sleep else '关闭'}")
+                return {"ok": True, "message": f"防睡眠={'开' if self.prevent_sleep else '关'}", "status": self.status_snapshot()}
+
+            if act == "set_max_videos":
+                self.max_videos = max(0, int(payload.get("max_videos", 0)))
+                self.log(f"刷课上限已设为：{self.max_videos} 节（0 表示不限）")
+                return {"ok": True, "message": f"上限={self.max_videos}", "status": self.status_snapshot()}
+
+            if act == "set_after_finish":
+                af = str(payload.get("after_finish") or "none").strip().lower()
+                if af not in ("none", "lock", "sleep"):
+                    return {"ok": False, "error": f"不支持的刷完动作: {af}"}
+                self.after_finish_action = af
+                label_map = {"none": "无动作", "lock": "自动锁屏", "sleep": "自动睡眠"}
+                self.log(f"刷完后动作已设为：{label_map[af]}")
+                return {"ok": True, "message": f"刷完动作={label_map[af]}", "status": self.status_snapshot()}
+
+            if act == "switch_web_tab":
+                tab_id = str(payload.get("tab_id") or "").strip()
+                title_kw = str(payload.get("title_keyword") or "").strip()
+                try:
+                    tab = self.web_backend.connect(tab_id=tab_id, title_keyword=title_kw)
+                    self.mode = "web"
+                    self.target_label = f"{tab.get('title') or tab.get('url')} (CDP:{self.cdp_port})"
+                    self.current_video_title = tab.get("title") or ""
+                    self.tracker.clear_previous()
+                    self.pending_quiz = None
+                    self.last_error = ""
+                    self._last_answered_sig = ""
+                    self._last_quiz_pushed_at = 0.0
+                    if "unipus.cn" in str(tab.get("url") or "").lower():
+                        self.retry_with_correct_answer = True
+                    if hasattr(self.web_backend, "set_force_mute"):
+                        self.web_backend.set_force_mute(self.auto_mute)
+                    if hasattr(self.web_backend, "set_playback_rate") and abs(self.playback_rate - 1.0) > 0.02:
+                        self.web_backend.set_playback_rate(self.playback_rate)
+                    if self.state in ("IDLE", "STOPPED", "COMPLETED", "PAUSED_NEED_USER"):
+                        self.state = "RUNNING"
+                        self._stop_flag.clear()
+                        if self._worker is None or not self._worker.is_alive():
+                            self._worker = threading.Thread(target=self._loop, name="courseskip-loop", daemon=True)
+                            self._worker.start()
+                    if self.prevent_sleep:
+                        self.power_guard.enable_prevent_sleep()
+                    self.log(f"[热切页] 已无缝切换至标签页：{self.current_video_title}（0 Token）")
+                    return {"ok": True, "message": f"已切换到 {self.current_video_title}", "status": self.status_snapshot()}
+                except Exception as e:
+                    return {"ok": False, "error": f"切换标签页失败：{e}"}
+
+            if act == "open_reports_dir":
+                # 先自动静默导出最新复盘（如有记录），消除并发竞态
+                rp = self.report_writer.write_markdown(status_label="实时查看")
+                if rp:
+                    self.last_report_path = rp
+                target_open = self.last_report_path if (self.last_report_path and os.path.exists(self.last_report_path)) else self.report_writer.report_dir
+                try:
+                    if os.name == "nt" and os.environ.get("DSH_COURSESKIP_HEADLESS_ALERTS") != "1":
+                        os.startfile(target_open)  # type: ignore[attr-defined]
+                    return {"ok": True, "message": f"已打开：{target_open}", "path": target_open, "status": self.status_snapshot()}
+                except Exception as e:
+                    return {"ok": False, "error": f"打开复盘目录失败：{e}"}
 
             if act == "test_alert":
                 kind = str(payload.get("alert_kind") or "error")
@@ -839,19 +980,28 @@ class CourseSkipEngine:
         with self._lock:
             self.state = "COMPLETED"
             self.tracker.clear_previous()
+            self.power_guard.disable_prevent_sleep()
+            after_act = self.after_finish_action
             report_path = self.report_writer.write_markdown(status_label="全部完成")
             if report_path:
                 self.last_report_path = report_path
             summary = (
                 f"全部课程视频已刷完！\n"
                 f"共观看视频：{self.videos_completed} 个\n"
-                f"共自动答题：{self.quizzes_answered} 题（检查模式纠错 {self.quizzes_corrected} 次）"
+                f"共自动答题：{self.quizzes_answered} 题（纠错 {self.quizzes_corrected} 次｜本地缓存秒答 {self.cache_hits} 题）"
+                + (f"\n跳过语音/口语：{self.speech_skipped_count} 节" if self.speech_skipped_count else "")
                 + (f"\n复盘报告：{report_path}" if report_path else "")
             )
             self.log(summary.replace("\n", " | "))
         if self.enable_alerts:
             self.notifier.notify_completed("dsh-courseskip 刷课完成", summary)
         self._push_event("completed", {"message": summary, "report_path": self.last_report_path})
+        if after_act in ("lock", "sleep"):
+            self.log(f"已配置刷完后执行 [{after_act}]，将在 3 秒后执行...")
+            def _delayed_power() -> None:
+                time.sleep(3.0)
+                PowerGuard.execute_after_finish(after_act)
+            threading.Thread(target=_delayed_power, name="courseskip-after-finish", daemon=True).start()
 
     def _switch_next_video_detail(self, skip_strategies: Optional[List[str]] = None) -> Dict[str, Any]:
         try:
@@ -923,6 +1073,11 @@ class CourseSkipEngine:
             self.videos_completed += 1
             self.report_writer.record_video(self.current_video_title, prev_dur)
             self.log(f"已删除上一个视频时长记录（{prev_dur}s），累计完成 {self.videos_completed} 个视频。")
+            if self.videos_completed > 0 and self.videos_completed % 5 == 0:
+                self.notifier.notify_toast(
+                    "dsh-courseskip 进度里程碑",
+                    f"已完成 {self.videos_completed} 节视频，自动答题 {self.quizzes_answered} 题（缓存秒答 {self.cache_hits} 题）。",
+                )
             if self.max_videos > 0 and self.videos_completed >= self.max_videos:
                 self._trigger_completed()
                 return
@@ -977,6 +1132,8 @@ class CourseSkipEngine:
                         self.web_backend.enable_background_keepalive(active=True)
                     if hasattr(self.web_backend, "set_force_mute"):
                         self.web_backend.set_force_mute(self.auto_mute)
+                    if hasattr(self.web_backend, "set_playback_rate") and abs(self.playback_rate - 1.0) > 0.02:
+                        self.web_backend.set_playback_rate(self.playback_rate)
                     if hasattr(self.web_backend, "ensure_playing"):
                         self.web_backend.ensure_playing()
                 except Exception:
@@ -1052,7 +1209,10 @@ class CourseSkipEngine:
 
             try:
                 if mode == "web":
-                    probed = self.web_backend.probe_state(auto_mute=self.auto_mute)
+                    try:
+                        probed = self.web_backend.probe_state(auto_mute=self.auto_mute, playback_rate=self.playback_rate)
+                    except TypeError:
+                        probed = self.web_backend.probe_state(auto_mute=self.auto_mute)
                     consecutive_errors = 0
                     title = probed.get("title") or self.current_video_title
                     page_url = str(probed.get("url") or "")
@@ -1106,6 +1266,7 @@ class CourseSkipEngine:
                                 tried.append(via)
                             if skipped_ok:
                                 self.log("[语音输入跳过] 已成功跳过语音任务并进入下一节。")
+                                self.notifier.notify_toast("dsh-courseskip 跳过语音任务", f"已自动跳过「{title[:30]}」并记入复盘报告。")
                             else:
                                 self._trigger_exception(
                                     f"检测到语音输入任务「{title}」，已记录跳过日志，但未能自动切到下一节，请手动点击下一节后继续。"
@@ -1128,25 +1289,61 @@ class CourseSkipEngine:
                                 time.sleep(1.5)
                             continue
 
+                        # 1a. 本地题库缓存优先命中：遇到过的题直接 0 Token 秒答提交！
+                        quiz_text = str(quiz.get("text_preview") or "")
+                        cached = self.quiz_cache.lookup(quiz_text)
+                        if cached:
+                            c_opts = list(cached.get("selected_options") or [])
+                            c_txt = str(cached.get("text_answer") or "")
+                            self.log(f"[本地题库命中｜0 Token] 匹配到历史答案（选项={c_opts}，填空={c_txt[:30]}），直接自动填写提交...")
+                            try:
+                                c_res = self.web_backend.submit_quiz_answer(selected_options=c_opts, text_answer=c_txt)
+                                if c_res.get("ok"):
+                                    with self._lock:
+                                        self.quizzes_answered += 1
+                                        self.cache_hits += 1
+                                        self._last_answered_sig = quiz_sig
+                                        self._last_answered_at = time.monotonic()
+                                        self.report_writer.record_quiz(
+                                            summary=quiz_text[:160],
+                                            draft=None,
+                                            final_options=c_opts,
+                                            final_text=c_txt,
+                                            corrected=False,
+                                            self_check_notes="本地题库缓存 0 Token 秒答命中",
+                                        )
+                                    self.notifier.notify_toast("dsh-courseskip 题库秒答 (0 Token)", f"已自动填写历史缓存答案：{c_opts or c_txt[:20]}")
+                                    time.sleep(1.2)
+                                    continue
+                            except Exception as ce:
+                                self.log(f"[本地题库命中] 自动提交失败，降级交由 DeepSeek 处理：{ce}")
+
                         stagnant_ticks = 0
                         if hasattr(self.web_backend, "set_keepalive_active"):
                             try:
                                 self.web_backend.set_keepalive_active(False)
                             except Exception:
                                 pass
-                        # 先截屏再切 WAITING_QUIZ，防止最小化截屏超时导致状态永久卡死在 WAITING_QUIZ 且不发事件
-                        shot_path = self._next_shot_path("quiz")
+                        # 1b. 纯文本优先省流模式：若题目不含图片/公式且提取的题干与选项完整，跳过截屏直接发纯文本（单题省 ~85% Token）
+                        can_text_only = (
+                            self.text_first_quiz
+                            and not bool(quiz.get("has_visual_media"))
+                            and len(quiz_text.strip()) >= 24
+                            and len(quiz.get("options") or []) >= 2
+                        )
                         captured_path = ""
-                        try:
-                            shot = self.web_backend.capture_screenshot(shot_path)
-                            captured_path = str(shot.get("path") or "")
-                        except Exception as cap_err:
-                            self.log(f"后台截屏超时/失败（已自动降级为纯文本题干推送给 DeepSeek）：{cap_err}")
+                        if not can_text_only:
+                            shot_path = self._next_shot_path("quiz")
+                            try:
+                                shot = self.web_backend.capture_screenshot(shot_path)
+                                captured_path = str(shot.get("path") or "")
+                            except Exception as cap_err:
+                                self.log(f"后台截屏超时/失败（已自动降级为纯文本题干推送给 DeepSeek）：{cap_err}")
                         with self._lock:
                             self.state = "WAITING_QUIZ"
                             self.tracker.pause()
                             self.pending_quiz = {
-                                "summary": quiz.get("text_preview", "")[:160],
+                                "summary": quiz_text[:160],
                                 "quiz_sig": quiz_sig,
                                 "screenshot_path": captured_path,
                                 "quiz_context": quiz,
@@ -1155,7 +1352,7 @@ class CourseSkipEngine:
                         self.log(
                             "检测到网页习题，已截取画面映射给 DeepSeek 等待作答..."
                             if captured_path
-                            else "检测到网页习题（纯文本题干模式），已推送给 DeepSeek 等待作答..."
+                            else "检测到纯文本网页习题（省流模式跳过截屏，直传题干与选项给 DeepSeek）..."
                         )
                         self._push_event(
                             "quiz_detected",

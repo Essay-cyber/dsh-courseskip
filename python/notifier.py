@@ -14,6 +14,7 @@ import ctypes
 import math
 import os
 import struct
+import subprocess
 import threading
 import wave
 from typing import List, Tuple
@@ -121,3 +122,85 @@ class Notifier:
         self.history.append({"kind": "completed", "title": title, "message": message})
         self.play_sound("completed")
         self.show_popup(title, message, kind="completed")
+
+    def notify_toast(self, title: str, message: str) -> None:
+        """发送不抢焦点的 Windows 右下角轻量系统气泡通知（0 第三方依赖）。"""
+        self.history.append({"kind": "toast", "title": title, "message": message})
+        if self._is_headless() or os.name != "nt":
+            return
+
+        def _toast_thread() -> None:
+            try:
+                safe_title = str(title or "dsh-courseskip").replace("'", "''")[:64]
+                safe_msg = str(message or "").replace("'", "''").replace("\n", " ")[:180]
+                ps = (
+                    "Add-Type -AssemblyName System.Windows.Forms; "
+                    "Add-Type -AssemblyName System.Drawing; "
+                    "$n = New-Object System.Windows.Forms.NotifyIcon; "
+                    "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+                    "$n.Visible = $true; "
+                    f"$n.ShowBalloonTip(3500, '{safe_title}', '{safe_msg}', [System.Windows.Forms.ToolTipIcon]::Info); "
+                    "Start-Sleep -Milliseconds 4000; "
+                    "$n.Dispose()"
+                )
+                creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                    timeout=10,
+                    creationflags=creation,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_toast_thread, name="courseskip-toast", daemon=True).start()
+
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+class PowerGuard:
+    """Windows 防自动睡眠锁与刷完自动锁屏/睡眠执行器。"""
+
+    def __init__(self) -> None:
+        self.active: bool = False
+
+    def enable_prevent_sleep(self) -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+            self.active = True
+            return True
+        except Exception:
+            return False
+
+    def disable_prevent_sleep(self) -> None:
+        if not self.active or os.name != "nt":
+            self.active = False
+            return
+        try:
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+        except Exception:
+            pass
+        self.active = False
+
+    @staticmethod
+    def execute_after_finish(action: str) -> str:
+        act = str(action or "none").strip().lower()
+        if act in ("", "none"):
+            return "none"
+        if os.environ.get("DSH_COURSESKIP_HEADLESS_ALERTS") == "1" or os.name != "nt":
+            return f"simulated:{act}"
+        try:
+            if act == "lock":
+                ctypes.windll.user32.LockWorkStation()
+                return "lock"
+            if act == "sleep":
+                ctypes.windll.powrprof.SetSuspendState(0, 0, 0)
+                return "sleep"
+        except Exception:
+            pass
+        return f"failed:{act}"

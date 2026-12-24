@@ -54,12 +54,15 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
     from PySide6.QtWidgets import (
         QApplication,
         QCheckBox,
+        QComboBox,
         QDoubleSpinBox,
         QHBoxLayout,
         QLabel,
+        QMenu,
         QPlainTextEdit,
         QProgressBar,
         QPushButton,
+        QSpinBox,
         QVBoxLayout,
         QWidget,
     )
@@ -88,6 +91,8 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
                 QPushButton:hover { background-color: #343D54; }
                 QPushButton#ResumeHot { background-color: #276749; border-color: #48BB78; font-weight: bold; }
                 QPushButton#Danger { background-color: #5C2329; border-color: #8A333C; }
+                QComboBox, QSpinBox, QDoubleSpinBox { background-color: #242A38; color: #E6EAF2; border: 1px solid #384159; border-radius: 4px; padding: 2px 4px; }
+                QComboBox QAbstractItemView, QMenu { background-color: #1F2433; color: #E6EAF2; selection-background-color: #34405A; border: 1px solid #384159; }
                 QProgressBar { background-color: #242A38; border: none; border-radius: 3px; height: 8px; text-align: center; }
                 QProgressBar::chunk { background-color: #4EA8DE; border-radius: 3px; }
                 QPlainTextEdit { background-color: #0F1118; border: 1px solid #2A3142; border-radius: 4px; font-family: Consolas, monospace; font-size: 11px; color: #B7C0D1; }
@@ -169,16 +174,43 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
             cfg1.addWidget(self.spin_delay)
             body_lay.addLayout(cfg1)
 
-            # 开关行 2：网页静音 + 免打扰
+            # 开关行 2：网页静音 + 免打扰 + 纯文本省流 + 防睡眠
             cfg2 = QHBoxLayout()
-            self.chk_mute = QCheckBox("网页自动静音")
+            self.chk_mute = QCheckBox("网页静音")
             self.chk_mute.stateChanged.connect(self.on_toggle_mute)
-            self.chk_quiet = QCheckBox("免打扰(仅弹窗无声)")
+            self.chk_quiet = QCheckBox("免打扰")
             self.chk_quiet.stateChanged.connect(self.on_toggle_quiet)
+            self.chk_text_first = QCheckBox("纯文本省流")
+            self.chk_text_first.setChecked(True)
+            self.chk_text_first.stateChanged.connect(self.on_toggle_text_first)
+            self.chk_nosleep = QCheckBox("防睡眠")
+            self.chk_nosleep.setChecked(True)
+            self.chk_nosleep.stateChanged.connect(self.on_toggle_nosleep)
             cfg2.addWidget(self.chk_mute)
             cfg2.addWidget(self.chk_quiet)
-            cfg2.addStretch(1)
+            cfg2.addWidget(self.chk_text_first)
+            cfg2.addWidget(self.chk_nosleep)
             body_lay.addLayout(cfg2)
+
+            # 开关行 3：倍速 + 刷课上限 + 刷完动作
+            cfg3 = QHBoxLayout()
+            cfg3.addWidget(QLabel("倍速:"))
+            self.cmb_rate = QComboBox()
+            self.cmb_rate.addItems(["1.0x", "1.25x", "1.5x", "2.0x"])
+            self.cmb_rate.currentTextChanged.connect(self.on_change_rate)
+            cfg3.addWidget(self.cmb_rate)
+            cfg3.addWidget(QLabel("上限:"))
+            self.spin_max = QSpinBox()
+            self.spin_max.setRange(0, 200)
+            self.spin_max.setSpecialValueText("不限")
+            self.spin_max.valueChanged.connect(self.on_change_max)
+            cfg3.addWidget(self.spin_max)
+            cfg3.addWidget(QLabel("刷完:"))
+            self.cmb_after = QComboBox()
+            self.cmb_after.addItems(["无", "锁屏", "睡眠"])
+            self.cmb_after.currentIndexChanged.connect(self.on_change_after)
+            cfg3.addWidget(self.cmb_after)
+            body_lay.addLayout(cfg3)
 
             # 按钮行 1
             row1 = QHBoxLayout()
@@ -186,19 +218,19 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
             self.btn_pause.clicked.connect(self.on_pause_resume)
             self.btn_next = QPushButton("切下一集")
             self.btn_next.clicked.connect(lambda: self._call_control("next_video"))
-            self.btn_shot = QPushButton("截屏测试")
-            self.btn_shot.clicked.connect(self.on_capture)
+            self.btn_switch_tab = QPushButton("热切页(0Token)")
+            self.btn_switch_tab.clicked.connect(self.on_switch_tab_menu)
             row1.addWidget(self.btn_pause)
             row1.addWidget(self.btn_next)
-            row1.addWidget(self.btn_shot)
+            row1.addWidget(self.btn_switch_tab)
             body_lay.addLayout(row1)
 
             # 按钮行 2
             row2 = QHBoxLayout()
-            self.btn_pick = QPushButton("拾取下一集")
+            self.btn_pick = QPushButton("拾取坐标")
             self.btn_pick.clicked.connect(self.on_pick_next)
-            self.btn_report = QPushButton("导出复盘")
-            self.btn_report.clicked.connect(lambda: self._call_control("export_report"))
+            self.btn_report = QPushButton("打开复盘")
+            self.btn_report.clicked.connect(self.on_open_reports)
             self.btn_diag = QPushButton("复制诊断")
             self.btn_diag.clicked.connect(self.on_copy_diag)
             self.btn_stop = QPushButton("停止")
@@ -276,6 +308,51 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
             if not self._syncing:
                 self._call_control("set_quiet_mode", {"value": self.chk_quiet.isChecked()})
 
+        def on_toggle_text_first(self) -> None:
+            if not self._syncing:
+                self._call_control("set_text_first_quiz", {"value": self.chk_text_first.isChecked()})
+
+        def on_toggle_nosleep(self) -> None:
+            if not self._syncing:
+                self._call_control("set_prevent_sleep", {"value": self.chk_nosleep.isChecked()})
+
+        def on_change_rate(self, txt: str) -> None:
+            if not self._syncing:
+                try:
+                    self._call_control("set_playback_rate", {"rate": float(txt.replace("x", ""))})
+                except Exception:
+                    pass
+
+        def on_change_max(self, val: int) -> None:
+            if not self._syncing:
+                self._call_control("set_max_videos", {"max_videos": int(val)})
+
+        def on_change_after(self, idx: int) -> None:
+            if not self._syncing:
+                mapping = ["none", "lock", "sleep"]
+                self._call_control("set_after_finish", {"after_finish": mapping[idx] if 0 <= idx < 3 else "none"})
+
+        def on_switch_tab_menu(self) -> None:
+            try:
+                res = client.request("/api/targets", {})
+                tabs = res.get("web_targets") or []
+            except Exception:
+                tabs = []
+            if not tabs:
+                self._show_toast("未在 9222 端口发现可切换的网页标签页")
+                return
+            menu = QMenu(self)
+            for t in tabs[:12]:
+                label = (t.get("title") or t.get("url") or "未命名")[:38]
+                tid = t.get("id") or ""
+                act = menu.addAction(label)
+                act.triggered.connect(lambda _c=False, tab_id=tid: self._call_control("switch_web_tab", {"tab_id": tab_id}))
+            menu.exec(self.btn_switch_tab.mapToGlobal(self.btn_switch_tab.rect().bottomLeft()))
+
+        def on_open_reports(self) -> None:
+            self._call_control("open_reports_dir")
+            self._show_toast("已打开最新复盘报告 / 复盘目录")
+
         def on_change_delay(self, val: float) -> None:
             if not self._syncing:
                 self._call_control("set_delay", {"delay_sec": float(val)})
@@ -345,15 +422,27 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
             else:
                 self.progress.setValue(0)
             self.stats_lbl.setText(
-                f"已看：{st.get('videos_completed', 0)} 节 | 已答：{st.get('quizzes_answered', 0)} 题 | 纠错：{st.get('quizzes_corrected', 0)} 次"
+                f"已看:{st.get('videos_completed', 0)} | 答题:{st.get('quizzes_answered', 0)}(缓存{st.get('cache_hits', 0)}) | 跳过语音:{st.get('speech_skipped_count', 0)}"
             )
             self.btn_pause.setText("恢复" if self._last_state in ("PAUSED", "PAUSED_NEED_USER", "WAITING_QUIZ") else "暂停")
             self._syncing = True
             self.chk_check.setChecked(bool(st.get("check_mode", True)))
             self.chk_mute.setChecked(bool(st.get("auto_mute", False)))
             self.chk_quiet.setChecked(bool(st.get("quiet_mode", False)))
+            self.chk_text_first.setChecked(bool(st.get("text_first_quiz", True)))
+            self.chk_nosleep.setChecked(bool(st.get("prevent_sleep", True)))
             if not self.spin_delay.hasFocus():
                 self.spin_delay.setValue(float(st.get("post_video_delay_sec", 1.5)))
+            if not self.spin_max.hasFocus():
+                self.spin_max.setValue(int(st.get("max_videos", 0)))
+            rate_str = f"{float(st.get('playback_rate', 1.0)):g}x"
+            if "." not in rate_str:
+                rate_str = rate_str.replace("x", ".0x")
+            idx_r = self.cmb_rate.findText(rate_str)
+            if idx_r >= 0:
+                self.cmb_rate.setCurrentIndex(idx_r)
+            after_map = {"none": 0, "lock": 1, "sleep": 2}
+            self.cmb_after.setCurrentIndex(after_map.get(str(st.get("after_finish_action", "none")), 0))
             self._syncing = False
             logs = res.get("logs") or []
             self.log_box.setPlainText("\n".join(logs))
@@ -385,8 +474,8 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
     root.configure(bg=bg)
 
     screen_w = root.winfo_screenwidth()
-    win_w = 370
-    expanded_h = 415
+    win_w = 380
+    expanded_h = 465
     root.geometry(f"{win_w}x{expanded_h}+{screen_w - win_w - 24}+60")
 
     drag = {"x": 0, "y": 0}
@@ -534,33 +623,68 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
     delay_spin.pack(side="right")
     tk.Label(cfg1, text="延迟(s):", bg=bg, fg="#A0AABF").pack(side="right", padx=(0, 4))
 
-    # 开关行 2：网页自动静音 + 免打扰
+    # 开关行 2：网页静音 + 免打扰 + 纯文本省流 + 防睡眠
     cfg2 = tk.Frame(body, bg=bg)
-    cfg2.pack(fill="x", pady=(0, 5))
+    cfg2.pack(fill="x", pady=(0, 4))
     mute_var = tk.BooleanVar(value=False)
     quiet_var = tk.BooleanVar(value=False)
-    tk.Checkbutton(
-        cfg2,
-        text="网页自动静音",
-        variable=mute_var,
-        command=lambda: (None if state_holder["syncing"] else call_ctrl("set_auto_mute", {"value": bool(mute_var.get())})),
-        bg=bg,
-        fg=fg,
-        selectcolor="#253047",
-        activebackground=bg,
-        activeforeground=fg,
-    ).pack(side="left", padx=(0, 8))
-    tk.Checkbutton(
-        cfg2,
-        text="免打扰(仅弹窗无声)",
-        variable=quiet_var,
-        command=lambda: (None if state_holder["syncing"] else call_ctrl("set_quiet_mode", {"value": bool(quiet_var.get())})),
-        bg=bg,
-        fg=fg,
-        selectcolor="#253047",
-        activebackground=bg,
-        activeforeground=fg,
-    ).pack(side="left")
+    text_first_var = tk.BooleanVar(value=True)
+    nosleep_var = tk.BooleanVar(value=True)
+    for txt_lbl, bvar, act_name in [
+        ("静音", mute_var, "set_auto_mute"),
+        ("免打扰", quiet_var, "set_quiet_mode"),
+        ("纯文本省流", text_first_var, "set_text_first_quiz"),
+        ("防睡眠", nosleep_var, "set_prevent_sleep"),
+    ]:
+        tk.Checkbutton(
+            cfg2,
+            text=txt_lbl,
+            variable=bvar,
+            command=lambda v=bvar, a=act_name: (None if state_holder["syncing"] else call_ctrl(a, {"value": bool(v.get())})),
+            bg=bg,
+            fg=fg,
+            selectcolor="#253047",
+            activebackground=bg,
+            activeforeground=fg,
+        ).pack(side="left", padx=(0, 4))
+
+    # 开关行 3：倍速 + 刷完动作 + 刷课上限
+    cfg3 = tk.Frame(body, bg=bg)
+    cfg3.pack(fill="x", pady=(0, 5))
+    tk.Label(cfg3, text="倍速:", bg=bg, fg="#A0AABF").pack(side="left")
+    rate_var = tk.StringVar(value="1.0x")
+    rate_cb = ttk.Combobox(cfg3, textvariable=rate_var, values=["1.0x", "1.25x", "1.5x", "2.0x"], width=5, state="readonly")
+    rate_cb.bind("<<ComboboxSelected>>", lambda _e: (None if state_holder["syncing"] else call_ctrl("set_playback_rate", {"rate": float(rate_var.get().replace("x", ""))})))
+    rate_cb.pack(side="left", padx=(2, 8))
+
+    tk.Label(cfg3, text="上限:", bg=bg, fg="#A0AABF").pack(side="left")
+    max_var = tk.StringVar(value="0")
+
+    def on_max_apply(_e=None) -> None:
+        if state_holder["syncing"]:
+            return
+        try:
+            call_ctrl("set_max_videos", {"max_videos": int(max_var.get())})
+        except Exception:
+            pass
+
+    max_spin = tk.Spinbox(cfg3, from_=0, to=200, width=4, textvariable=max_var, command=on_max_apply, bg="#242A38", fg=fg, bd=0)
+    max_spin.bind("<Return>", on_max_apply)
+    max_spin.bind("<FocusOut>", on_max_apply)
+    max_spin.pack(side="left", padx=(2, 8))
+
+    tk.Label(cfg3, text="刷完:", bg=bg, fg="#A0AABF").pack(side="left")
+    after_var = tk.StringVar(value="无")
+    after_cb = ttk.Combobox(cfg3, textvariable=after_var, values=["无", "锁屏", "睡眠"], width=4, state="readonly")
+
+    def on_after_sel(_e=None) -> None:
+        if state_holder["syncing"]:
+            return
+        mp = {"无": "none", "锁屏": "lock", "睡眠": "sleep"}
+        call_ctrl("set_after_finish", {"after_finish": mp.get(after_var.get(), "none")})
+
+    after_cb.bind("<<ComboboxSelected>>", on_after_sel)
+    after_cb.pack(side="left", padx=(2, 0))
 
     # 按钮行 1
     row1 = tk.Frame(body, bg=bg)
@@ -576,16 +700,30 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
         side="left", fill="x", expand=True, padx=(0, 4)
     )
 
-    def on_capture_click() -> None:
-        def _worker() -> None:
+    def on_switch_tab_click() -> None:
+        def _fetch_tabs() -> None:
             try:
-                client.request("/api/capture", {"reason": "overlay_debug"})
+                res = client.request("/api/targets", {})
+                tabs = res.get("web_targets") or []
             except Exception:
-                pass
+                tabs = []
 
-        threading.Thread(target=_worker, daemon=True).start()
+            def _show_menu() -> None:
+                if not tabs:
+                    show_toast("未在 9222 端口发现可切换的网页标签页")
+                    return
+                menu = tk.Menu(root, tearoff=0, bg="#242A38", fg=fg)
+                for t in tabs[:12]:
+                    lbl = (t.get("title") or t.get("url") or "未命名")[:38]
+                    tid = t.get("id") or ""
+                    menu.add_command(label=lbl, command=lambda tab_id=tid: call_ctrl("switch_web_tab", {"tab_id": tab_id}))
+                menu.tk_popup(root.winfo_rootx() + 180, root.winfo_rooty() + 210)
 
-    tk.Button(row1, text="截屏测试", bg=btn_bg, fg=fg, bd=0, pady=4, command=on_capture_click).pack(
+            root.after(0, _show_menu)
+
+        threading.Thread(target=_fetch_tabs, daemon=True).start()
+
+    tk.Button(row1, text="热切页(0Token)", bg=btn_bg, fg=fg, bd=0, pady=4, command=on_switch_tab_click).pack(
         side="left", fill="x", expand=True
     )
 
@@ -627,10 +765,14 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    tk.Button(row2, text="拾取下一集", bg=btn_bg, fg=fg, bd=0, pady=4, command=on_pick_click).pack(
+    def on_open_reports_click() -> None:
+        call_ctrl("open_reports_dir")
+        show_toast("已打开最新复盘报告 / 复盘目录")
+
+    tk.Button(row2, text="拾取坐标", bg=btn_bg, fg=fg, bd=0, pady=4, command=on_pick_click).pack(
         side="left", fill="x", expand=True, padx=(0, 3)
     )
-    tk.Button(row2, text="导出复盘", bg=btn_bg, fg=fg, bd=0, pady=4, command=lambda: call_ctrl("export_report")).pack(
+    tk.Button(row2, text="打开复盘", bg=btn_bg, fg=fg, bd=0, pady=4, command=on_open_reports_click).pack(
         side="left", fill="x", expand=True, padx=(0, 3)
     )
     tk.Button(row2, text="复制诊断", bg=btn_bg, fg=fg, bd=0, pady=4, command=on_diag_click).pack(
@@ -677,15 +819,25 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
             else:
                 progress["value"] = 0
             stats_var.set(
-                f"已看：{st.get('videos_completed', 0)} 节 | 已答：{st.get('quizzes_answered', 0)} 题 | 纠错：{st.get('quizzes_corrected', 0)} 次"
+                f"已看:{st.get('videos_completed', 0)} | 答题:{st.get('quizzes_answered', 0)}(缓存{st.get('cache_hits', 0)}) | 跳过语音:{st.get('speech_skipped_count', 0)}"
             )
             pause_btn.config(text="恢复" if cur_state in ("PAUSED", "PAUSED_NEED_USER", "WAITING_QUIZ") else "暂停")
             state_holder["syncing"] = True
             check_var.set(bool(st.get("check_mode", True)))
             mute_var.set(bool(st.get("auto_mute", False)))
             quiet_var.set(bool(st.get("quiet_mode", False)))
+            text_first_var.set(bool(st.get("text_first_quiz", True)))
+            nosleep_var.set(bool(st.get("prevent_sleep", True)))
             if root.focus_get() != delay_spin:
                 delay_var.set(str(st.get("post_video_delay_sec", 1.5)))
+            if root.focus_get() != max_spin:
+                max_var.set(str(st.get("max_videos", 0)))
+            r_str = f"{float(st.get('playback_rate', 1.0)):g}x"
+            if "." not in r_str:
+                r_str = r_str.replace("x", ".0x")
+            rate_var.set(r_str)
+            after_rev = {"none": "无", "lock": "锁屏", "sleep": "睡眠"}
+            after_var.set(after_rev.get(str(st.get("after_finish_action", "none")), "无"))
             state_holder["syncing"] = False
             state_holder["offline_count"] = 0
 

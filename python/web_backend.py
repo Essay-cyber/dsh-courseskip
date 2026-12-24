@@ -636,12 +636,49 @@ class WebCDPBackend:
         except Exception:
             return False
 
-    def probe_state(self, auto_mute: bool = False) -> Dict[str, Any]:
-        """探测网页当前视频播放状态（支持同源 iframe 与自动静音）、小节标题以及是否出现习题。"""
+    def set_playback_rate(self, rate: float = 1.0) -> bool:
+        """设置网页视频播放倍速（范围 0.5x ~ 2.0x，默认 1.0x）。"""
+        safe_rate = max(0.5, min(2.0, float(rate or 1.0)))
+        if self.ws is None:
+            return False
+        js = f"""
+        (() => {{
+          const collectDocs = (root, out = []) => {{
+            if (!root || out.includes(root)) return out;
+            out.push(root);
+            for (const f of Array.from(root.querySelectorAll('iframe'))) {{
+              try {{ if (f.contentDocument) collectDocs(f.contentDocument, out); }} catch (e) {{}}
+            }}
+            return out;
+          }};
+          const docs = collectDocs(document);
+          let count = 0;
+          for (const d of docs) {{
+            for (const v of Array.from(d.querySelectorAll('video'))) {{
+              try {{
+                if (Math.abs((v.playbackRate || 1) - {safe_rate}) > 0.01) {{
+                  v.playbackRate = {safe_rate};
+                }}
+                count++;
+              }} catch (e) {{}}
+            }}
+          }}
+          return count > 0;
+        }})();
+        """
+        try:
+            return bool(self.evaluate(js))
+        except Exception:
+            return False
+
+    def probe_state(self, auto_mute: bool = False, playback_rate: float = 1.0) -> Dict[str, Any]:
+        """探测网页当前视频播放状态（支持同源 iframe、自动静音与可选倍速）、小节标题以及是否出现习题。"""
         mute_flag = "true" if auto_mute else "false"
+        safe_rate = max(0.5, min(2.0, float(playback_rate or 1.0)))
         js = f"""
         (() => {{
           const autoMute = {mute_flag};
+          const targetRate = {safe_rate};
           const collectDocs = (root, out = []) => {{
             if (!root || out.includes(root)) return out;
             out.push(root);
@@ -671,21 +708,26 @@ class WebCDPBackend:
             }}
             const v = videos.sort((a, b) => (b.duration || 0) - (a.duration || 0))[0];
             mainVideo = v;
+            if (Math.abs((v.playbackRate || 1) - targetRate) > 0.02) {{
+              try {{ v.playbackRate = targetRate; }} catch (e) {{}}
+            }}
             const duration = Number.isFinite(v.duration) ? v.duration : 0;
             const currentTime = Number.isFinite(v.currentTime) ? v.currentTime : 0;
+            const actualRate = Math.max(0.5, Number(v.playbackRate) || 1);
             const nearEnd = duration > 0 && currentTime >= duration - 1.2;
             mainNearEnd = nearEnd;
             videoInfo = {{
               found: true,
               duration: duration,
               currentTime: currentTime,
-              remaining: Math.max(0, duration - currentTime),
+              playbackRate: actualRate,
+              remaining: Math.max(0, (duration - currentTime) / actualRate),
               paused: Boolean(v.paused),
               ended: Boolean(v.ended || nearEnd),
               src: v.currentSrc || v.src || '',
             }};
           }} else {{
-            videoInfo = {{ found: false, duration: 0, currentTime: 0, remaining: 0, paused: false, ended: false, src: '' }};
+            videoInfo = {{ found: false, duration: 0, currentTime: 0, playbackRate: 1.0, remaining: 0, paused: false, ended: false, src: '' }};
           }}
 
           const isVisible = (el) => {{
@@ -750,11 +792,21 @@ class WebCDPBackend:
               const t = (lb.innerText || '').trim().replace(/\\s+/g, ' ');
               if (t && t.length <= 200) options.push(t);
             }}
+            const hasVisualMedia = Array.from(root.querySelectorAll('img, canvas, math, .katex, .MathJax, svg')).some(el => {{
+              if (!isVisible(el)) return false;
+              const tag = (el.tagName || '').toLowerCase();
+              const r = el.getBoundingClientRect();
+              if (tag === 'svg') return r.width > 64 || r.height > 64;
+              if (tag === 'img' || tag === 'canvas') return r.width > 36 && r.height > 24;
+              return true;
+            }});
+            const quizText = (root.innerText || '').trim().slice(0, 1200);
             quiz = {{
               detected: true,
-              text_preview: (root.innerText || '').trim().slice(0, 800),
+              text_preview: quizText,
               option_count: inputs.length || options.length,
               options: options.slice(0, 10),
+              has_visual_media: hasVisualMedia,
             }};
           }} else {{
             quiz = {{ detected: false }};

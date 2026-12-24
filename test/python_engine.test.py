@@ -301,6 +301,103 @@ class TestCourseSkipEngine(unittest.TestCase):
         self.assertIn("跳过的语音/口语任务", md)
         self.assertIn("Unit 1 Speaking", md)
 
+    def test_quiz_cache_text_first_playback_rate_and_tab_switch(self):
+        class FakeSmartWebBackend:
+            def __init__(self):
+                self.tab = {"id": "t1", "title": "课程A", "url": "https://example.edu/courseA"}
+                self.capture_calls = 0
+                self.submitted = []
+                self.rate = 1.0
+                self.quiz_active = True
+                self.quiz_text = "下列哪一项是 Python 中用于定义函数的关键字？ A. func B. def C. lambda D. class"
+
+            def connect(self, tab_id="", title_keyword=""):
+                if tab_id == "t2":
+                    self.tab = {"id": "t2", "title": "课程B", "url": "https://example.edu/courseB"}
+                return dict(self.tab)
+
+            def disconnect(self):
+                pass
+
+            def set_keepalive_active(self, active):
+                pass
+
+            def set_force_mute(self, enabled):
+                pass
+
+            def set_playback_rate(self, rate):
+                self.rate = rate
+                return True
+
+            def capture_screenshot(self, out_path):
+                self.capture_calls += 1
+                return {"path": out_path, "width": 800, "height": 600}
+
+            def probe_state(self, auto_mute=False, playback_rate=1.0):
+                if self.quiz_active:
+                    return {
+                        "title": self.tab["title"],
+                        "url": self.tab["url"],
+                        "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                        "quiz": {
+                            "detected": True,
+                            "text_preview": self.quiz_text,
+                            "option_count": 4,
+                            "options": ["A. func", "B. def", "C. lambda", "D. class"],
+                            "has_visual_media": False,
+                        },
+                        "speech_task": {"detected": False},
+                    }
+                return {
+                    "title": self.tab["title"],
+                    "url": self.tab["url"],
+                    "video": {"found": True, "duration": 60, "currentTime": 10, "remaining": 50 / max(0.5, playback_rate), "paused": False, "ended": False, "src": "v.mp4"},
+                    "quiz": {"detected": False},
+                    "speech_task": {"detected": False},
+                }
+
+            def submit_quiz_answer(self, selected_options=None, text_answer=""):
+                self.submitted.append(list(selected_options or []))
+                self.quiz_active = False
+                return {"ok": True, "submitted": True}
+
+        fake = FakeSmartWebBackend()
+        self.engine.web_backend = fake
+        res = self.engine.start({"mode": "web", "check_mode": False, "enable_alerts": False, "text_first_quiz": True})
+        self.assertTrue(res["ok"])
+
+        # 1. 纯文本题（无图片/公式）应跳过截屏直接推送 quiz_detected（省 ~85% Token）
+        ev = self.engine.wait_event(timeout_sec=5.0)
+        self.assertEqual(ev["event"], "quiz_detected")
+        self.assertEqual(ev.get("screenshot_path"), "")
+        self.assertEqual(fake.capture_calls, 0)
+
+        # 2. 首次作答并自动写入本地题库缓存
+        ans = self.engine.answer_quiz({"stage": "verified", "selected_options": ["B"]})
+        self.assertTrue(ans["ok"])
+        self.assertEqual(self.engine.quiz_cache.count(), 1)
+
+        # 3. 再次遇到同一道题（换了 URL）：本地题库 0 Token 秒答命中，无需唤醒 DeepSeek
+        fake.tab["url"] = "https://example.edu/courseA/review"
+        fake.quiz_active = True
+        for _ in range(25):
+            if self.engine.cache_hits >= 1:
+                break
+            time.sleep(0.2)
+        self.assertEqual(self.engine.cache_hits, 1)
+        self.assertEqual(fake.submitted, [["B"], ["B"]])
+        self.assertEqual(fake.capture_calls, 0)
+
+        # 4. 倍速、刷完动作、热切标签页、打开复盘目录
+        self.assertTrue(self.engine.control("set_playback_rate", {"rate": 1.5})["ok"])
+        self.assertAlmostEqual(fake.rate, 1.5)
+        self.assertTrue(self.engine.control("set_after_finish", {"after_finish": "lock"})["ok"])
+        sw = self.engine.control("switch_web_tab", {"tab_id": "t2"})
+        self.assertTrue(sw["ok"])
+        self.assertIn("课程B", sw["status"]["current_video_title"])
+        op = self.engine.control("open_reports_dir")
+        self.assertTrue(op["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,8 +71,8 @@ function summarizeStatus(st) {
   if (!st) return ['暂无状态。'];
   const dur = st.duration_tracker || {};
   const lines = [
-    `状态=${st.state || 'IDLE'} | 模式=${st.mode || '-'} | 视频=${st.current_video_title || '未识别'} | 剩余=${dur.active ? formatSeconds(dur.remaining_sec) : '-'} | 已看=${st.videos_completed ?? 0} | 已答=${st.quizzes_answered ?? 0}(纠错${st.quizzes_corrected ?? 0})${st.speech_skipped_count ? ` | 跳过语音=${st.speech_skipped_count}` : ''}`,
-    `选项：检查=${st.check_mode ? '开' : '关'} 延迟=${st.post_video_delay_sec ?? 1.5}s 静音=${st.auto_mute ? '开' : '关'} 免打扰=${st.quiet_mode ? '开' : '关'}${st.retry_with_correct_answer ? ' 试做纠错=开' : ''}`,
+    `状态=${st.state || 'IDLE'} | 模式=${st.mode || '-'} | 视频=${st.current_video_title || '未识别'} | 剩余=${dur.active ? formatSeconds(dur.remaining_sec) : '-'} | 已看=${st.videos_completed ?? 0} | 已答=${st.quizzes_answered ?? 0}(纠错${st.quizzes_corrected ?? 0}${st.cache_hits ? `/缓存${st.cache_hits}` : ''})${st.speech_skipped_count ? ` | 跳过语音=${st.speech_skipped_count}` : ''}`,
+    `选项：检查=${st.check_mode ? '开' : '关'} 延迟=${st.post_video_delay_sec ?? 1.5}s 静音=${st.auto_mute ? '开' : '关'} 免打扰=${st.quiet_mode ? '开' : '关'} 倍速=${st.playback_rate ?? 1}x 纯文本省流=${st.text_first_quiz ? '开' : '关'} 防睡眠=${st.prevent_sleep ? '开' : '关'}${st.retry_with_correct_answer ? ' 试做纠错=开' : ''}`,
   ];
   if (st.latest_version) lines.push(`新版本可用：v${st.latest_version}（当前 v${st.current_version}）`);
   if (st.last_report_path) lines.push(`复盘报告：${st.last_report_path}`);
@@ -166,6 +166,10 @@ function buildTools(ctx, bridge) {
           initial_duration_sec: num('已知当前视频时长（秒）'),
           skip_speech_tasks: bool('遇到语音输入/口语录音任务时自动跳过并记入日志，默认 true'),
           retry_with_correct_answer: bool('试做提交后自动读取系统正确答案并重做修正（U 校园自动开启）'),
+          text_first_quiz: bool('纯文本题目不截屏直传题干省 Token，默认 true'),
+          playback_rate: num('网页视频倍速（0.5~2.0，默认 1.0）'),
+          prevent_sleep: bool('刷课期间防电脑自动睡眠，默认 true'),
+          after_finish_action: str('刷完后动作："none"|"lock"|"sleep"'),
         },
         ['mode'],
       ),
@@ -409,10 +413,14 @@ function buildTools(ctx, bridge) {
       parameters: params(
         {
           action: str(
-            '"pause"|"resume"|"resume_after_manual"|"stop"|"next_video"|"set_check_mode"|"set_delay"|"set_auto_mute"|"set_quiet_mode"|"export_report"|"show_overlay"|"hide_overlay"|"test_alert"',
+            '"pause"|"resume"|"resume_after_manual"|"stop"|"next_video"|"set_check_mode"|"set_delay"|"set_auto_mute"|"set_quiet_mode"|"set_playback_rate"|"set_text_first_quiz"|"set_prevent_sleep"|"set_max_videos"|"set_after_finish"|"switch_web_tab"|"export_report"|"open_reports_dir"|"show_overlay"|"hide_overlay"|"test_alert"',
           ),
-          value: bool('开关类指令的布尔值'),
+          value: bool('开关类指令布尔值'),
           delay_sec: num('set_delay 秒数'),
+          rate: num('set_playback_rate 倍速（0.5~2.0）'),
+          max_videos: num('set_max_videos 上限节数（0=不限）'),
+          after_finish: str('set_after_finish："none"|"lock"|"sleep"'),
+          tab_id: str('switch_web_tab 目标标签页 ID'),
           alert_kind: str('test_alert 类型："error"|"completed"'),
         },
         ['action'],

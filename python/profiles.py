@@ -8,6 +8,7 @@ dsh-courseskip 用户体验增强模块：
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -81,6 +82,82 @@ class ProfileStore:
             self._data[key] = cur
             self._save()
             return dict(cur)
+
+
+class QuizCacheStore:
+    """本地题库缓存（quiz-cache.json）：重复遇见的题目 0 Token 秒答。"""
+
+    def __init__(self, state_dir: str, max_entries: int = 500) -> None:
+        self.path = os.path.join(state_dir, "quiz-cache.json")
+        self.max_entries = max_entries
+        self._lock = threading.RLock()
+        self._data: Dict[str, Dict[str, Any]] = self._load()
+
+    @staticmethod
+    def fingerprint(question_text: str) -> str:
+        norm = re.sub(r"\s+", " ", str(question_text or "").strip())
+        # 去除纯数字题号前缀（如 "1." / "第1题"）以提升跨试卷命中率
+        norm = re.sub(r"^(?:第\s*\d+\s*题|\d+\s*[.、:：\)）])\s*", "", norm)
+        norm = norm[:400].strip().lower()
+        if len(norm) < 12:
+            return ""
+        return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+    def _load(self) -> Dict[str, Dict[str, Any]]:
+        try:
+            if os.path.exists(self.path):
+                with open(self.path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    return raw
+        except Exception:
+            pass
+        return {}
+
+    def _save(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def lookup(self, question_text: str) -> Optional[Dict[str, Any]]:
+        fp = self.fingerprint(question_text)
+        if not fp:
+            return None
+        with self._lock:
+            hit = self._data.get(fp)
+            return dict(hit) if isinstance(hit, dict) else None
+
+    def save(
+        self,
+        question_text: str,
+        selected_options: List[str],
+        text_answer: str = "",
+        source: str = "deepseek",
+    ) -> bool:
+        fp = self.fingerprint(question_text)
+        if not fp or (not selected_options and not text_answer):
+            return False
+        with self._lock:
+            self._data[fp] = {
+                "preview": re.sub(r"\s+", " ", str(question_text or "").strip())[:100],
+                "selected_options": list(selected_options or []),
+                "text_answer": str(text_answer or ""),
+                "source": source,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            if len(self._data) > self.max_entries:
+                # 清理最早写入的条目
+                oldest_key = next(iter(self._data))
+                self._data.pop(oldest_key, None)
+            self._save()
+            return True
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._data)
 
 
 class ReportWriter:
