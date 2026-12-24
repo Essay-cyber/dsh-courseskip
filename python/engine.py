@@ -115,6 +115,8 @@ class CourseSkipEngine:
         self.enable_alerts: bool = bool(cfg.get("enableAlerts", True))
         self.auto_mute: bool = bool(cfg.get("autoMute", False))
         self.quiet_mode: bool = bool(cfg.get("quietMode", False))
+        self.skip_speech_tasks: bool = bool(cfg.get("skipSpeechTasks", True))
+        self.retry_with_correct_answer: bool = bool(cfg.get("retryWithCorrectAnswer", False))
         self.cdp_port: int = int(cfg.get("cdpPort", 9222))
 
         self.plugin_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -148,8 +150,12 @@ class CourseSkipEngine:
         self.videos_completed: int = 0
         self.quizzes_answered: int = 0
         self.quizzes_corrected: int = 0
+        self.speech_skipped_count: int = 0
         self.last_error: str = ""
         self.pending_quiz: Optional[Dict[str, Any]] = None
+        self._last_answered_sig: str = ""
+        self._last_answered_at: float = 0.0
+        self._last_quiz_pushed_at: float = 0.0
 
         self._stop_flag = threading.Event()
         self._worker: Optional[threading.Thread] = None
@@ -192,14 +198,14 @@ class CourseSkipEngine:
     def _next_shot_path(self, prefix: str = "frame") -> str:
         self._shot_seq += 1
         self._prune_old_shots(keep=30)
-        return os.path.join(self.shot_dir, f"{prefix}-{int(time.time())}-{self._shot_seq}.png")
+        return os.path.join(self.shot_dir, f"{prefix}-{int(time.time())}-{self._shot_seq}.jpg")
 
     def _prune_old_shots(self, keep: int = 30) -> None:
         try:
             files = [
                 os.path.join(self.shot_dir, f)
                 for f in os.listdir(self.shot_dir)
-                if f.endswith(".png")
+                if f.endswith((".png", ".jpg", ".jpeg"))
             ]
             if len(files) <= keep:
                 return
@@ -241,6 +247,9 @@ class CourseSkipEngine:
                 "videos_completed": self.videos_completed,
                 "quizzes_answered": self.quizzes_answered,
                 "quizzes_corrected": self.quizzes_corrected,
+                "speech_skipped_count": self.speech_skipped_count,
+                "skip_speech_tasks": self.skip_speech_tasks,
+                "retry_with_correct_answer": self.retry_with_correct_answer,
                 "last_error": self.last_error,
                 "duration_tracker": self.tracker.to_dict(),
                 "pending_quiz": self.pending_quiz,
@@ -285,8 +294,11 @@ class CourseSkipEngine:
             self.videos_completed = 0
             self.quizzes_answered = 0
             self.quizzes_corrected = 0
+            self.speech_skipped_count = 0
             self.last_error = ""
             self.pending_quiz = None
+            self._last_answered_sig = ""
+            self._last_answered_at = 0.0
             self.tracker = DurationTracker()
             self._pending_events.clear()
 
@@ -299,7 +311,15 @@ class CourseSkipEngine:
                     )
                     self.target_label = f"{tab.get('title') or tab.get('url')} (CDP:{self.cdp_port})"
                     self.current_video_title = tab.get("title") or ""
+                    tab_url_lower = str(tab.get("url") or "").lower()
                     self.profile_key = normalize_profile_key("web", str(tab.get("url") or tab.get("title") or ""))
+                    # 检测到 U 校园域名时自动启用“试做后按系统正确答案修改”与“跳过语音输入”
+                    if "unipus.cn" in tab_url_lower:
+                        if "retry_with_correct_answer" not in opts:
+                            self.retry_with_correct_answer = True
+                        if "skip_speech_tasks" not in opts:
+                            self.skip_speech_tasks = True
+                        self.log("检测到 U 校园（unipus.cn），已自动启用：语音输入跳过 + 试题试做按系统正确答案修正。")
                 else:
                     win = self.desktop_backend.attach(
                         hwnd=int(opts.get("target_hwnd") or 0),
@@ -336,6 +356,10 @@ class CourseSkipEngine:
             if "quiet_mode" in opts:
                 self.quiet_mode = bool(opts["quiet_mode"])
                 self.notifier.quiet_mode = self.quiet_mode
+            if "skip_speech_tasks" in opts:
+                self.skip_speech_tasks = bool(opts["skip_speech_tasks"])
+            if "retry_with_correct_answer" in opts:
+                self.retry_with_correct_answer = bool(opts["retry_with_correct_answer"])
             if self.mode == "web" and hasattr(self.web_backend, "set_force_mute"):
                 try:
                     self.web_backend.set_force_mute(self.auto_mute)
@@ -353,13 +377,14 @@ class CourseSkipEngine:
             self._stop_flag.clear()
             self.log(f"启动刷课 [{self.mode}] -> {self.target_label} | 检查模式={'开' if self.check_mode else '关'}")
 
-            # 捕获首帧画面供 DeepSeek 了解当前界面
+            # 仅在桌面端且未传初始时长时捕获首帧（网页端 DOM 自动读时长，不浪费首帧视觉 Token）
             shot_path = None
-            try:
-                shot = self.capture_frame(reason="start")
-                shot_path = shot.get("screenshot_path")
-            except Exception as e:
-                self.log(f"首帧捕获跳过：{e}")
+            if self.mode == "desktop" and not (init_dur is not None and float(init_dur) > 0):
+                try:
+                    shot = self.capture_frame(reason="start")
+                    shot_path = shot.get("screenshot_path")
+                except Exception as e:
+                    self.log(f"首帧捕获跳过：{e}")
 
             self._worker = threading.Thread(target=self._loop, name="courseskip-loop", daemon=True)
             self._worker.start()
@@ -441,9 +466,26 @@ class CourseSkipEngine:
             self.log(f"已记录当前视频时长：{dur:.1f}s（标题：{self.current_video_title or '未命名'}）")
             return {"ok": True, "duration_sec": dur, "status": self.status_snapshot()}
 
-    def wait_event(self, timeout_sec: float = 25.0) -> Dict[str, Any]:
-        deadline = time.monotonic() + max(1.0, min(120.0, float(timeout_sec)))
+    def wait_event(self, timeout_sec: float = 120.0) -> Dict[str, Any]:
+        deadline = time.monotonic() + max(1.0, min(600.0, float(timeout_sec)))
         with self._event_cond:
+            # 防丢事件自愈：若引擎正停在 WAITING_QUIZ 且队列为空（例如上次连接中断导致 DSH 没收到截图），立即补发待答习题事件
+            if (
+                not self._pending_events
+                and self.state == "WAITING_QUIZ"
+                and self.pending_quiz
+                and (time.monotonic() - self._last_quiz_pushed_at) >= 8.0
+            ):
+                pq = dict(self.pending_quiz)
+                self._last_quiz_pushed_at = time.monotonic()
+                return {
+                    "ok": True,
+                    "event": "quiz_detected",
+                    "timestamp": time.time(),
+                    "screenshot_path": pq.get("screenshot_path") or "",
+                    "quiz_context": pq.get("quiz_context"),
+                    "status": self.status_snapshot(),
+                }
             while not self._pending_events:
                 if self._stop_flag.is_set():
                     return {"ok": True, "event": "stopped", "status": self.status_snapshot()}
@@ -493,55 +535,110 @@ class CourseSkipEngine:
                     self.pending_quiz = {}
                 self.pending_quiz["draft_answer"] = draft
                 self.log(f"【检查模式】已暂存初答 {selected or text_answer}，等待 DeepSeek 自主复核...")
-                shot_path = self.pending_quiz.get("screenshot_path")
+                # 原题目截图已在上一轮对话上下文中，不再重复传图以节省视觉 Token
                 return {
                     "ok": True,
                     "needs_check": True,
                     "draft_answer": draft,
-                    "screenshot_path": shot_path,
                     "status": self.status_snapshot(),
                 }
 
-            # 正式执行作答与提交
-            try:
-                if self.mode == "web":
-                    submit_res = self.web_backend.submit_quiz_answer(selected_options=selected, text_answer=text_answer)
-                    if not submit_res.get("ok"):
-                        raise RuntimeError("网页端未匹配到可点击的选项或提交按钮")
-                elif self.mode == "desktop":
-                    valid_points = [
-                        (int(pt[0]), int(pt[1]))
-                        for pt in click_points
-                        if isinstance(pt, (list, tuple)) and len(pt) == 2
-                    ]
-                    valid_submit = (
-                        (int(submit_point[0]), int(submit_point[1]))
-                        if isinstance(submit_point, (list, tuple)) and len(submit_point) == 2
-                        else None
-                    )
-                    if not valid_points and not text_answer and valid_submit is None:
-                        return {
-                            "ok": False,
-                            "error": "桌面端答题必须提供至少一项有效操作（click_points 选项坐标、text_answer 文本或 submit_point 提交按钮坐标），请根据截图坐标重新提交。",
-                        }
-                    for cx, cy in valid_points:
-                        self.desktop_backend.click_client_point(cx, cy)
-                        time.sleep(0.15)
-                    if text_answer and hasattr(self.desktop_backend, "send_text"):
-                        self.desktop_backend.send_text(text_answer)
-                        time.sleep(0.1)
-                    if valid_submit is not None:
-                        self.desktop_backend.click_client_point(valid_submit[0], valid_submit[1])
-                else:
-                    raise RuntimeError("当前未绑定刷课目标")
-            except Exception as e:
-                self._trigger_exception(f"自动答题提交失败：{e}")
-                return {"ok": False, "error": str(e)}
+            # 快照必要字段后释放锁，再执行耗时的浏览器/桌面端点击与试做纠错等待，避免阻塞悬浮窗轮询
+            cur_mode = self.mode
+            retry_enabled = self.retry_with_correct_answer
+            pq = dict(self.pending_quiz or {})
+            already_retried = bool(pq.get("already_retried"))
 
+        # 正式执行作答与提交（锁外执行）
+        try:
+            if cur_mode == "web":
+                submit_res = self.web_backend.submit_quiz_answer(selected_options=selected, text_answer=text_answer)
+                if not submit_res.get("ok"):
+                    raise RuntimeError("网页端未匹配到可点击的选项或提交按钮")
+
+                # U 校园等平台支持：试做一次 -> 读取系统给出的正确答案 -> 自动点重做并按正确答案修改提交（每题最多触发 1 次防死循环）
+                if retry_enabled and not already_retried and hasattr(self.web_backend, "probe_feedback_and_correct_answers"):
+                    time.sleep(1.8)
+                    fb = self.web_backend.probe_feedback_and_correct_answers() or {}
+                    if fb.get("all_correct"):
+                        self.log("[试做核对] 本题首次提交已全对，无需修改。")
+                    elif fb.get("has_redo_button"):
+                        sys_opts = list(fb.get("correct_options") or [])
+                        sys_texts = list(fb.get("correct_texts") or [])
+                        if sys_opts or sys_texts:
+                            self.log(
+                                f"[试做纠错] 检测到系统正确答案（选项={sys_opts}，填空={sys_texts}），正在点击重做并按正确答案修改提交..."
+                            )
+                            redo_res = self.web_backend.click_redo_quiz() or {}
+                            if redo_res.get("clicked"):
+                                final_text_to_fill = " || ".join(sys_texts) if sys_texts else text_answer
+                                res2 = self.web_backend.submit_quiz_answer(
+                                    selected_options=sys_opts or selected,
+                                    text_answer=final_text_to_fill,
+                                )
+                                if res2.get("ok"):
+                                    selected = sys_opts or selected
+                                    text_answer = final_text_to_fill
+                                    corrected = True
+                                    self_check_notes = (
+                                        f"{self_check_notes} | " if self_check_notes else ""
+                                    ) + "已按系统批改给出的正确答案自动重做并修改提交"
+                                    self.log("[试做纠错] 已按系统正确答案修改并重新提交完成！")
+                                else:
+                                    self.log("[试做纠错] 重做后自动填入系统答案未完全命中，保留当前状态。")
+                        else:
+                            # 系统支持重做但答案样式复杂未能正则提取：截一张带系统正确答案的图交由 DeepSeek 照抄
+                            shot_path = self._next_shot_path("quiz-system-answer")
+                            shot = self.web_backend.capture_screenshot(shot_path)
+                            self.web_backend.click_redo_quiz()
+                            with self._lock:
+                                self.pending_quiz = {
+                                    "summary": "系统已给出正确答案并已点击重做，请直接照抄截图中系统显示的正确答案提交。",
+                                    "screenshot_path": shot["path"],
+                                    "already_retried": True,
+                                }
+                            self.log("[试做纠错] 系统已展示正确答案但格式较复杂，已截图并点击重做，推送给 DeepSeek 照抄修改...")
+                            self._push_event("quiz_detected", {"screenshot_path": shot["path"]})
+                            return {
+                                "ok": True,
+                                "needs_retry_from_screenshot": True,
+                                "screenshot_path": shot["path"],
+                                "status": self.status_snapshot(),
+                            }
+            elif cur_mode == "desktop":
+                valid_points = [
+                    (int(pt[0]), int(pt[1]))
+                    for pt in click_points
+                    if isinstance(pt, (list, tuple)) and len(pt) == 2
+                ]
+                valid_submit = (
+                    (int(submit_point[0]), int(submit_point[1]))
+                    if isinstance(submit_point, (list, tuple)) and len(submit_point) == 2
+                    else None
+                )
+                if not valid_points and not text_answer and valid_submit is None:
+                    return {
+                        "ok": False,
+                        "error": "桌面端答题必须提供至少一项有效操作（click_points 选项坐标、text_answer 文本或 submit_point 提交按钮坐标），请根据截图坐标重新提交。",
+                    }
+                for cx, cy in valid_points:
+                    self.desktop_backend.click_client_point(cx, cy)
+                    time.sleep(0.15)
+                if text_answer and hasattr(self.desktop_backend, "send_text"):
+                    self.desktop_backend.send_text(text_answer)
+                    time.sleep(0.1)
+                if valid_submit is not None:
+                    self.desktop_backend.click_client_point(valid_submit[0], valid_submit[1])
+            else:
+                raise RuntimeError("当前未绑定刷课目标")
+        except Exception as e:
+            self._trigger_exception(f"自动答题提交失败：{e}")
+            return {"ok": False, "error": str(e)}
+
+        with self._lock:
             self.quizzes_answered += 1
             if corrected:
                 self.quizzes_corrected += 1
-            pq = self.pending_quiz or {}
             self.report_writer.record_quiz(
                 summary=str(pq.get("summary") or ""),
                 draft=pq.get("draft_answer"),
@@ -555,9 +652,13 @@ class CourseSkipEngine:
                 f"已完成答题并提交：{selected or text_answer}"
                 + (f"（检查模式已纠错：{self_check_notes}）" if corrected else (f"（复核通过：{self_check_notes}）" if self_check_notes else ""))
             )
+            self._last_answered_sig = str(pq.get("quiz_sig") or pq.get("summary") or "")[:120]
+            self._last_answered_at = time.monotonic()
             self.pending_quiz = None
-            # 给页面留出 1.2 秒动画/关闭弹窗时间，避免刚提交完又把同一题检测一遍
-            time.sleep(1.2)
+
+        # 给页面留出 1.2 秒动画/关闭弹窗时间（锁外等待），避免刚提交完又把同一题检测一遍
+        time.sleep(1.2)
+        with self._lock:
             self.state = "RUNNING"
             self.tracker.resume()
             if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
@@ -930,6 +1031,7 @@ class CourseSkipEngine:
         last_video_url: str = ""
         stagnant_ticks = 0
         no_video_ticks = 0
+        last_speech_url: str = ""
         desktop_probe_ticks = 0
         desktop_last_thumb: Optional[bytes] = None
         consecutive_errors = 0
@@ -965,26 +1067,97 @@ class CourseSkipEngine:
                     if page_url:
                         last_video_url = page_url
 
+                    # 0.5 优先检测需要语音输入/口语录音的任务页（如 U 校园口语题）：直接记录日志并自动跳过
+                    speech_task = probed.get("speech_task") or {}
+                    if self.skip_speech_tasks and speech_task.get("detected"):
+                        speech_key = f"{page_url}|{title}"
+                        if speech_key != last_speech_url:
+                            last_speech_url = speech_key
+                            reason = str(speech_task.get("reason") or "需要语音输入/录音")
+                            with self._lock:
+                                self.speech_skipped_count += 1
+                                self.report_writer.record_skipped_speech(title=title, url=page_url, reason=reason)
+                            self.log(f"[语音输入跳过] 检测到需要语音输入/录音的页面「{title}」（{reason}），已记录日志并自动跳过至下一节...")
+                            before_id = (page_url, str(video.get("src") or ""), title)
+                            tried: List[str] = []
+                            skipped_ok = False
+                            for attempt in range(4):
+                                if self._stop_flag.is_set():
+                                    break
+                                res = self._switch_next_video_detail(skip_strategies=tried)
+                                if not res.get("clicked"):
+                                    break
+                                via = str(res.get("via") or f"strategy_{attempt}")
+                                if via in tried:
+                                    break
+                                if self._wait_web_switched(before_id, wait_steps=4):
+                                    skipped_ok = True
+                                    break
+                                rect = res.get("rect")
+                                if isinstance(rect, dict) and hasattr(self.web_backend, "dispatch_mouse_click"):
+                                    cx, cy = rect.get("x", 0), rect.get("y", 0)
+                                    if cx and cy:
+                                        self.web_backend.dispatch_mouse_click(cx, cy)
+                                        if self._wait_web_switched(before_id, wait_steps=3):
+                                            skipped_ok = True
+                                            break
+                                tried.append(via)
+                            if skipped_ok:
+                                self.log("[语音输入跳过] 已成功跳过语音任务并进入下一节。")
+                            else:
+                                self._trigger_exception(
+                                    f"检测到语音输入任务「{title}」，已记录跳过日志，但未能自动切到下一节，请手动点击下一节后继续。"
+                                )
+                            continue
+
                     # 1. 优先检查是否弹出习题
                     if quiz.get("detected"):
+                        quiz_sig = f"{page_url}|{str(quiz.get('text_preview') or '')[:60]}"
+                        # 防止独立习题页（如 U 校园）提交批改后仍停留在同页导致反复弹出同一道题：自动切向下一节
+                        if (
+                            self._last_answered_sig
+                            and quiz_sig == self._last_answered_sig
+                            and (time.monotonic() - self._last_answered_at) < 30.0
+                        ):
+                            if not video.get("found"):
+                                self.log("当前独立习题页已提交完成，自动切换至下一节...")
+                                self._last_answered_sig = ""
+                                self._switch_next_video()
+                                time.sleep(1.5)
+                            continue
+
                         stagnant_ticks = 0
+                        if hasattr(self.web_backend, "set_keepalive_active"):
+                            try:
+                                self.web_backend.set_keepalive_active(False)
+                            except Exception:
+                                pass
+                        # 先截屏再切 WAITING_QUIZ，防止最小化截屏超时导致状态永久卡死在 WAITING_QUIZ 且不发事件
+                        shot_path = self._next_shot_path("quiz")
+                        captured_path = ""
+                        try:
+                            shot = self.web_backend.capture_screenshot(shot_path)
+                            captured_path = str(shot.get("path") or "")
+                        except Exception as cap_err:
+                            self.log(f"后台截屏超时/失败（已自动降级为纯文本题干推送给 DeepSeek）：{cap_err}")
                         with self._lock:
                             self.state = "WAITING_QUIZ"
                             self.tracker.pause()
-                        if hasattr(self.web_backend, "set_keepalive_active"):
-                            self.web_backend.set_keepalive_active(False)
-                        shot_path = self._next_shot_path("quiz")
-                        shot = self.web_backend.capture_screenshot(shot_path)
-                        with self._lock:
                             self.pending_quiz = {
                                 "summary": quiz.get("text_preview", "")[:160],
-                                "screenshot_path": shot["path"],
+                                "quiz_sig": quiz_sig,
+                                "screenshot_path": captured_path,
                                 "quiz_context": quiz,
                             }
-                        self.log("检测到网页习题，已截取画面映射给 DeepSeek 等待作答...")
+                            self._last_quiz_pushed_at = time.monotonic()
+                        self.log(
+                            "检测到网页习题，已截取画面映射给 DeepSeek 等待作答..."
+                            if captured_path
+                            else "检测到网页习题（纯文本题干模式），已推送给 DeepSeek 等待作答..."
+                        )
                         self._push_event(
                             "quiz_detected",
-                            {"screenshot_path": shot["path"], "quiz_context": quiz},
+                            {"screenshot_path": captured_path, "quiz_context": quiz},
                         )
                         continue
 
@@ -1010,17 +1183,22 @@ class CourseSkipEngine:
                         no_video_ticks += 1
                         if no_video_ticks >= 12 and not self.tracker.active:
                             no_video_ticks = 0
+                            shot_path = self._next_shot_path("non-video")
+                            captured_path = ""
+                            try:
+                                shot = self.web_backend.capture_screenshot(shot_path)
+                                captured_path = str(shot.get("path") or "")
+                            except Exception as cap_err:
+                                self.log(f"非视频页后台截屏失败（仍推送给 DeepSeek 处理）：{cap_err}")
                             with self._lock:
                                 self.state = "WAITING_QUIZ"
-                            shot_path = self._next_shot_path("non-video")
-                            shot = self.web_backend.capture_screenshot(shot_path)
-                            with self._lock:
                                 self.pending_quiz = {
                                     "summary": f"当前页面未检测到视频（{title}），可能是作业入口页或图文页，请看图决定答题或切下一集。",
-                                    "screenshot_path": shot["path"],
+                                    "screenshot_path": captured_path,
                                 }
-                            self.log("连续 12 秒未检测到视频元素，已截图推送给 DeepSeek 查看是否为作业/图文页...")
-                            self._push_event("quiz_detected", {"screenshot_path": shot["path"]})
+                                self._last_quiz_pushed_at = time.monotonic()
+                            self.log("连续 12 秒未检测到视频元素，已推送给 DeepSeek 查看是否为作业/图文页...")
+                            self._push_event("quiz_detected", {"screenshot_path": captured_path})
                             continue
                     else:
                         stagnant_ticks = 0

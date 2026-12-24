@@ -128,7 +128,7 @@ def build_handler(engine: CourseSkipEngine, overlay_mgr: OverlayManager, token: 
                     return
 
                 if self.path == "/api/wait_event":
-                    res = engine.wait_event(timeout_sec=float(body.get("timeout_sec") or 25.0))
+                    res = engine.wait_event(timeout_sec=float(body.get("timeout_sec") or 120.0))
                     self._send_json(200, res)
                     return
 

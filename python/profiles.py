@@ -97,6 +97,17 @@ class ReportWriter:
         self.target_label = target_label
         self.videos: List[Dict[str, Any]] = []
         self.quizzes: List[Dict[str, Any]] = []
+        self.skipped_speech: List[Dict[str, Any]] = []
+
+    def record_skipped_speech(self, title: str, url: str = "", reason: str = "") -> None:
+        self.skipped_speech.append(
+            {
+                "time": time.strftime("%H:%M:%S"),
+                "title": title or "未命名语音/口语任务",
+                "url": url or "",
+                "reason": reason or "需要语音输入/录音",
+            }
+        )
 
     def record_video(self, title: str, duration_sec: Optional[float]) -> None:
         self.videos.append(
@@ -131,7 +142,7 @@ class ReportWriter:
         )
 
     def write_markdown(self, status_label: str = "已完成") -> Optional[str]:
-        if not self.videos and not self.quizzes:
+        if not self.videos and not self.quizzes and not self.skipped_speech:
             return None
         base_name = f"report-{time.strftime('%Y%m%d-%H%M%S')}"
         out_path = os.path.join(self.report_dir, f"{base_name}.md")
@@ -151,7 +162,8 @@ class ReportWriter:
             f"- **结束状态**：{status_label}",
             f"- **运行模式**：{self.mode or '-'} | **目标**：{self.target_label or '-'}",
             f"- **总计观看视频**：{len(self.videos)} 节（约 {total_sec / 60:.1f} 分钟）",
-            f"- **总计自动答题**：{len(self.quizzes)} 题（检查模式自检纠错 {corrected_cnt} 次）",
+            f"- **总计自动答题**：{len(self.quizzes)} 题（检查/试做纠错 {corrected_cnt} 次）",
+            f"- **跳过语音/口语任务**：{len(self.skipped_speech)} 节",
             "",
             "## 已观看视频清单",
             "",
@@ -183,6 +195,16 @@ class ReportWriter:
                 lines.append("")
         else:
             lines.append("（本次任务未遇到需要作答的习题）")
+
+        if self.skipped_speech:
+            lines.extend(["", "## 跳过的语音/口语任务（可后续手动补做）", ""])
+            lines.append("| 序号 | 时间 | 任务标题 | 跳过原因 | 页面链接 |")
+            lines.append("| :--- | :--- | :--- | :--- | :--- |")
+            for idx, sp in enumerate(self.skipped_speech, 1):
+                stitle = str(sp["title"]).replace("|", "\\|")
+                sreason = str(sp["reason"]).replace("|", "\\|")
+                surl = str(sp["url"]).replace("|", "\\|")
+                lines.append(f"| {idx} | {sp['time']} | {stitle} | {sreason} | {surl} |")
 
         with open(out_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines).strip() + "\n")

@@ -162,6 +162,7 @@ class WebCDPBackend:
         except Exception:
             return []
         tabs: List[Dict[str, Any]] = []
+        all_real_tabs: List[Dict[str, Any]] = []
         kw = (keyword or "").strip().lower()
         for item in raw:
             if item.get("type") != "page":
@@ -171,16 +172,20 @@ class WebCDPBackend:
                 continue
             title = str(item.get("title") or "")
             page_url = str(item.get("url") or "")
+            entry = {
+                "id": item.get("id", ""),
+                "title": title,
+                "url": page_url,
+                "ws_url": ws_url,
+            }
+            if not page_url.startswith(("edge://", "chrome://", "about:")):
+                all_real_tabs.append(entry)
             if kw and kw not in title.lower() and kw not in page_url.lower():
                 continue
-            tabs.append(
-                {
-                    "id": item.get("id", ""),
-                    "title": title,
-                    "url": page_url,
-                    "ws_url": ws_url,
-                }
-            )
+            tabs.append(entry)
+        # 若按关键字过滤为空（例如搜中文“u校园”但网页标题是英文“Unipus”），自动回退返回全部真实标签页，防止 AI 误以为没开网页而重复打开新页
+        if kw and not tabs and all_real_tabs:
+            return all_real_tabs
         return tabs
 
     def connect(self, tab_id: str = "", title_keyword: str = "") -> Dict[str, Any]:
@@ -768,6 +773,33 @@ class WebCDPBackend:
             }} catch (e) {{}}
           }}
 
+          // 检测需要语音输入/口语录音评测的任务页（如 U 校园口语跟读/录音题，排除普通视频与听力播放控件）
+          let speechTask = {{ detected: false, reason: '' }};
+          if (!videoPlaying) {{
+            const speechBtnPattern = /(开始录音|点击录音|重新录音|停止录音|按住说话|语音输入|语音评测|口语评测|口语练习|开始跟读|点击跟读|开始朗读|录制音频|Start\\s*Recording|Click\\s*to\\s*Record|Hold\\s*to\\s*Speak)/i;
+            const speechCandidates = docs.flatMap(d => Array.from(d.querySelectorAll(
+              'button, [role="button"], a, span, div, [class*="record"], [class*="mic"], [class*="speech"], [class*="oral"], [class*="speaking"]'
+            ))).filter(el => {{
+              if (!isVisible(el)) return false;
+              if (el.closest && el.closest('video, .vjs-control-bar, [class*="video-control"], [class*="player-control"]')) return false;
+              const cls = (typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')).toLowerCase();
+              if (/mute|volume|audio-play|listen/.test(cls)) return false;
+              const txt = ((el.innerText || '') + ' ' + (el.title || '') + ' ' + (el.getAttribute('aria-label') || '')).trim();
+              if (txt.length <= 60 && speechBtnPattern.test(txt)) return true;
+              const rect = el.getBoundingClientRect();
+              if (rect.width >= 24 && rect.width <= 180 && rect.height >= 24 && rect.height <= 180) {{
+                if (/(record-btn|btn-record|mic-btn|microphone|voice-input|speech-record|oral-record)/.test(cls)) return true;
+              }}
+              return false;
+            }});
+            if (speechCandidates.length > 0) {{
+              const first = speechCandidates[0];
+              const reasonTxt = ((first.innerText || '') + ' ' + (first.title || '') + ' ' + (first.getAttribute('aria-label') || '')).trim().replace(/\\s+/g, ' ').slice(0, 40)
+                || '检测到录音/麦克风输入控件';
+              speechTask = {{ detected: true, reason: reasonTxt }};
+            }}
+          }}
+
           let hasUnfinishedHint = false;
           const bodyHeadText = (document.body && document.body.innerText ? document.body.innerText.slice(0, 1200) : '');
           const pctMatch = bodyHeadText.match(/完成度[：:\\s]*(\\d+(?:\\.\\d+)?)%/);
@@ -780,6 +812,7 @@ class WebCDPBackend:
             url: location.href || '',
             video: videoInfo,
             quiz: quiz,
+            speech_task: speechTask,
             has_unfinished_hint: hasUnfinishedHint,
           }};
         }})();
@@ -787,22 +820,37 @@ class WebCDPBackend:
         return self.evaluate(js) or {}
 
     def capture_screenshot(self, out_path: str) -> Dict[str, Any]:
-        """通过 CDP 后台抓取当前标签页画面（最小化同样有效）。"""
-        res = self.send("Page.captureScreenshot", {"format": "png", "fromSurface": True})
+        """通过 CDP 后台抓取当前标签页画面（含最小化/后台标签页防超时重试），自动压缩为 <=1280px JPEG。"""
+        params = {"format": "jpeg", "quality": 78, "fromSurface": True, "optimizeForSpeed": True}
+        try:
+            res = self.send("Page.captureScreenshot", params)
+        except Exception:
+            # 最小化或非激活标签页可能不产出 Compositor 帧导致超时：尝试激活标签页上下文并降级重试一次
+            try:
+                self.send("Page.bringToFront")
+            except Exception:
+                pass
+            res = self.send("Page.captureScreenshot", {"format": "jpeg", "quality": 78, "fromSurface": False, "optimizeForSpeed": True})
         b64 = res.get("data", "")
         if not b64:
             raise RuntimeError("CDP Page.captureScreenshot 未返回图像数据")
         raw = base64.b64decode(b64)
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-        with open(out_path, "wb") as f:
-            f.write(raw)
         width, height = 0, 0
         try:
+            import io
             from PIL import Image
-            with Image.open(out_path) as im:
+
+            with Image.open(io.BytesIO(raw)) as im:
+                im = im.convert("RGB")
+                max_side = 1280
+                if max(im.size) > max_side:
+                    im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
                 width, height = im.size
+                im.save(out_path, format="JPEG", quality=78, optimize=True)
         except Exception:
-            pass
+            with open(out_path, "wb") as f:
+                f.write(raw)
         return {
             "path": out_path,
             "width": width,
@@ -861,6 +909,11 @@ class WebCDPBackend:
           const tryClick = (rawEl, via) => {{
             const el = resolveClickable(rawEl);
             if (!isVisible(el) || isDisabled(el)) return null;
+            // 防止 <a target="_blank"> 切集时弹出多余新标签页，强制在当前页内跳转
+            const anchor = el.tagName === 'A' ? el : (el.closest ? el.closest('a') : null);
+            if (anchor && String(anchor.getAttribute('target') || '').toLowerCase() === '_blank') {{
+              try {{ anchor.setAttribute('target', '_self'); }} catch (e) {{}}
+            }}
             try {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); }} catch (e) {{}}
             const r = el.getBoundingClientRect();
             const cx = Math.round(r.left + r.width / 2);
@@ -1044,9 +1097,9 @@ class WebCDPBackend:
             }}
           }}
 
-          // 策略 4：通用“下一节/下一集/Next”文字按钮
+          // 策略 4：通用“下一节/下一集/下一页/Next”文字按钮（兼容雨课堂/超星/智慧树/U校园）
           if (!shouldSkip('keyword_match')) {{
-            const keywords = ['下一节', '下一集', '下一讲', '下一章', '下一个', '继续学习', '下节', 'Next'];
+            const keywords = ['下一节', '下一集', '下一讲', '下一章', '下一页', '下一单元', '下一步', '进入下一节', '下一个', '继续学习', '下节', 'Next Page', 'Next', 'Continue'];
             const btns = Array.from(document.querySelectorAll('button, a, [role="button"], .next, [class*="next"], [class*="Next"]'));
             for (const el of btns) {{
               if (isInsidePlayer(el)) continue;
@@ -1121,7 +1174,9 @@ class WebCDPBackend:
             return false;
           }};
 
-          const rawOptionNodes = docs.flatMap(d => Array.from(d.querySelectorAll('label, li, .option, [class*="option"], [class*="Option"]'))).filter(isVisible);
+          const rawOptionNodes = docs.flatMap(d => Array.from(d.querySelectorAll(
+            'label, li, .option, [class*="option"], [class*="Option"], [class*="choice"], [class*="Choice"]'
+          ))).filter(isVisible);
           // 保留最内层具体选项节点，避免匹配到包裹所有选项的外层列表容器
           const optionNodes = rawOptionNodes.filter(el => !rawOptionNodes.some(other => other !== el && el.contains(other)));
           for (const want of targets) {{
@@ -1195,7 +1250,7 @@ class WebCDPBackend:
           // 等待 180ms 让 Vue/React 响应式解除提交按钮的 disabled 状态
           await new Promise(r => setTimeout(r, 180));
 
-          const submitKeywords = ['提交', '确定', '确认', '交卷', '继续播放', '下一题', 'Submit', 'OK'];
+          const submitKeywords = ['提交答案', '核对答案', '提交', '确定', '确认', '交卷', '继续播放', '下一题', 'Submit', 'Check', 'OK'];
           const btns = docs.flatMap(d => Array.from(d.querySelectorAll('button, input[type="submit"], a, [role="button"]'))).filter(el => {{
             if (!isVisible(el)) return false;
             if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
@@ -1224,3 +1279,161 @@ class WebCDPBackend:
         }})();
         """
         return self.evaluate(js, await_promise=True) or {"ok": False, "clicked_options": [], "submitted": False}
+
+    def probe_feedback_and_correct_answers(self) -> Dict[str, Any]:
+        """
+        U 校园等支持“试做后查看正确答案并重做”的平台专用：
+        自动点击“查看答案/显示答案”（若有），判断当前是否全对、是否存在“重做/再做一次”按钮，
+        并尽量提取系统给出的标准答案（选项与填空词列表）。
+        """
+        js = r"""
+        (async () => {
+          const collectDocs = (root, out = []) => {
+            if (!root || out.includes(root)) return out;
+            out.push(root);
+            for (const f of Array.from(root.querySelectorAll('iframe'))) {
+              try { if (f.contentDocument) collectDocs(f.contentDocument, out); } catch (e) {}
+            }
+            return out;
+          };
+          const docs = collectDocs(document);
+          const isVisible = (el) => {
+            if (!el) return false;
+            const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+            const s = win.getComputedStyle(el);
+            if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+          };
+
+          // 1. 若页面有“查看答案 / 显示答案 / 参考答案”按钮，先点开以便提取正确答案
+          const revealKeywords = ['查看答案', '显示答案', '参考答案', '标准答案', 'Show Answer', 'View Answer', 'Answer Key'];
+          const allBtns = docs.flatMap(d => Array.from(d.querySelectorAll('button, a, span, div, [role="button"]'))).filter(isVisible);
+          for (const b of allBtns) {
+            const t = (b.innerText || '').trim();
+            if (t.length > 0 && t.length <= 24 && revealKeywords.some(k => t.toLowerCase().includes(k.toLowerCase()))) {
+              try { b.click(); } catch (e) {}
+              await new Promise(r => setTimeout(r, 450));
+              break;
+            }
+          }
+
+          const redoKeywords = ['再做一次', '重做', '重新作答', '重新答题', '再试一次', '清空重做', 'Try Again', 'Redo', 'Retry', 'Reset'];
+          const redoBtn = docs
+            .flatMap(d => Array.from(d.querySelectorAll('button, a, [role="button"], span')))
+            .find(el => {
+              if (!isVisible(el)) return false;
+              const t = (el.innerText || '').trim();
+              return t.length > 0 && t.length <= 24 && redoKeywords.some(k => t.toLowerCase().includes(k.toLowerCase()));
+            });
+
+          const fullText = docs.map(d => (d.body && d.body.innerText) || '').join('\n');
+          const wrongNodes = docs.flatMap(d => Array.from(d.querySelectorAll(
+            '[class*="wrong"], [class*="incorrect"], [class*="error-answer"], [class*="is-wrong"], .wrong, .error'
+          ))).filter(el => {
+            if (!isVisible(el)) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 6 && r.height > 6 && r.width < 900;
+          });
+          const hasAllCorrectText = /((?:得分|正确率|准确率|Score)[：:\s]*100%|100\s*分|全部正确|全对|满分|All\s*correct)/i.test(fullText);
+          const allCorrect = hasAllCorrectText && wrongNodes.length === 0;
+
+          // 2. 提取正确答案（选项字母 & 填空标准答案）
+          const correctOptions = [];
+          const correctTexts = [];
+
+          // 2a. 从高亮的正确选项节点提取（例如 .correct / .right-answer / [class*="correct-option"]）
+          const correctNodes = docs.flatMap(d => Array.from(d.querySelectorAll(
+            '[class*="correct-answer"], [class*="right-answer"], [class*="standard-answer"], [class*="answer-key"], [class*="answerText"], [class*="correctAnswer"], .correct-text, .right-text'
+          ))).filter(isVisible);
+          for (const node of correctNodes) {
+            const raw = (node.innerText || '').trim().replace(/^(正确答案|参考答案|标准答案|Answer|Key)[：:\s]*/i, '').trim();
+            if (!raw || raw.length > 200) continue;
+            if (/^[A-Ha-h]([\s,，、/]*[A-Ha-h])*$/.test(raw)) {
+              for (const ch of raw.toUpperCase().match(/[A-H]/g) || []) {
+                if (!correctOptions.includes(ch)) correctOptions.push(ch);
+              }
+            } else if (!correctTexts.includes(raw)) {
+              correctTexts.push(raw);
+            }
+          }
+
+          // 2b. 从文本正则提取 “正确答案：B / 参考答案：environment”
+          const ansRegex = /(?:正确答案|参考答案|标准答案|Correct\s*Answer|Answer\s*Key)[：:\s]+([^\n\r]{1,160})/gi;
+          let m;
+          while ((m = ansRegex.exec(fullText)) !== null) {
+            const val = (m[1] || '').trim();
+            if (!val) continue;
+            if (/^[A-Ha-h]([\s,，、/]*[A-Ha-h])*$/.test(val)) {
+              for (const ch of val.toUpperCase().match(/[A-H]/g) || []) {
+                if (!correctOptions.includes(ch)) correctOptions.push(ch);
+              }
+            } else if (/^(对|正确|√|错|错误|×|True|False|T|F)$/i.test(val)) {
+              if (!correctOptions.includes(val)) correctOptions.push(val);
+            } else if (!correctTexts.includes(val)) {
+              correctTexts.push(val);
+            }
+          }
+
+          return {
+            has_feedback: Boolean(redoBtn || correctOptions.length || correctTexts.length || wrongNodes.length || hasAllCorrectText),
+            all_correct: Boolean(allCorrect),
+            has_redo_button: Boolean(redoBtn),
+            redo_label: redoBtn ? (redoBtn.innerText || '').trim().slice(0, 30) : '',
+            correct_options: correctOptions.slice(0, 12),
+            correct_texts: correctTexts.slice(0, 20),
+            wrong_count: wrongNodes.length,
+          };
+        })();
+        """
+        return self.evaluate(js, await_promise=True) or {"has_feedback": False, "all_correct": False, "has_redo_button": False}
+
+    def click_redo_quiz(self) -> Dict[str, Any]:
+        """点击“再做一次 / 重做 / Try Again”按钮，并自动确认可能弹出的重做确认弹窗。"""
+        js = r"""
+        (async () => {
+          const collectDocs = (root, out = []) => {
+            if (!root || out.includes(root)) return out;
+            out.push(root);
+            for (const f of Array.from(root.querySelectorAll('iframe'))) {
+              try { if (f.contentDocument) collectDocs(f.contentDocument, out); } catch (e) {}
+            }
+            return out;
+          };
+          const docs = collectDocs(document);
+          const isVisible = (el) => {
+            if (!el) return false;
+            const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+            const s = win.getComputedStyle(el);
+            if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+          };
+          const redoKeywords = ['再做一次', '重做', '重新作答', '重新答题', '再试一次', '清空重做', 'Try Again', 'Redo', 'Retry', 'Reset'];
+          const redoBtn = docs
+            .flatMap(d => Array.from(d.querySelectorAll('button, a, [role="button"], span')))
+            .find(el => {
+              if (!isVisible(el)) return false;
+              const t = (el.innerText || '').trim();
+              return t.length > 0 && t.length <= 24 && redoKeywords.some(k => t.toLowerCase().includes(k.toLowerCase()));
+            });
+          if (!redoBtn) return { clicked: false, reason: '未找到重做按钮' };
+          redoBtn.click();
+          await new Promise(r => setTimeout(r, 350));
+
+          // 若弹出“确定要重做吗？”确认对话框，自动点确定
+          const confirmBtns = docs
+            .flatMap(d => Array.from(d.querySelectorAll('[role="dialog"] button, [class*="modal"] button, [class*="dialog"] button, .el-message-box__btns button')))
+            .filter(isVisible);
+          for (const cb of confirmBtns) {
+            const ct = (cb.innerText || '').trim();
+            if (/^(确定|确认|是|OK|Confirm|Yes)$/i.test(ct)) {
+              try { cb.click(); } catch (e) {}
+              break;
+            }
+          }
+          await new Promise(r => setTimeout(r, 500));
+          return { clicked: true, label: (redoBtn.innerText || '').trim().slice(0, 30) };
+        })();
+        """
+        return self.evaluate(js, await_promise=True) or {"clicked": False}

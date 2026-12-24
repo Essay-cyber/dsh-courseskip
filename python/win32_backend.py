@@ -398,7 +398,12 @@ class Win32DesktopBackend:
                     img = Image.frombuffer("RGBA", (width, height), buf, "raw", "BGRA", 0, 1).convert("RGB")
 
                 os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-                img.save(out_path, format="PNG")
+                # 桌面端保留原始像素宽高（确保 click_points 坐标精准），改用 JPEG 压缩降低传输与附件开销
+                fmt = "PNG" if out_path.lower().endswith(".png") else "JPEG"
+                if fmt == "JPEG":
+                    img.save(out_path, format="JPEG", quality=80, optimize=True)
+                else:
+                    img.save(out_path, format="PNG")
                 return {
                     "path": out_path,
                     "width": width,

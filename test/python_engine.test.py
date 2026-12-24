@@ -211,6 +211,96 @@ class TestCourseSkipEngine(unittest.TestCase):
         self.assertIn("<USER>", diag["report"])
         self.assertIn("<EMAIL>", diag["report"])
 
+    def test_unipus_speech_skip_and_retry_with_correct_answer(self):
+        class FakeUnipusBackend:
+            def __init__(self):
+                self.page = "speech"
+                self.submitted_history = []
+                self.redo_called = 0
+
+            def connect(self, tab_id="", title_keyword=""):
+                return {"id": "u1", "title": "U校园口语练习", "url": "https://ucontent.unipus.cn/course/1"}
+
+            def disconnect(self):
+                pass
+
+            def set_keepalive_active(self, active):
+                pass
+
+            def set_force_mute(self, enabled):
+                pass
+
+            def probe_state(self, auto_mute=False):
+                if self.page == "speech":
+                    return {
+                        "title": "Unit 1 Speaking",
+                        "url": "https://ucontent.unipus.cn/course/1/speaking",
+                        "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                        "quiz": {"detected": False},
+                        "speech_task": {"detected": True, "reason": "开始录音"},
+                    }
+                return {
+                    "title": "Unit 1 Quiz",
+                    "url": "https://ucontent.unipus.cn/course/1/quiz",
+                    "video": {"found": True, "duration": 100, "currentTime": 10, "remaining": 90, "paused": False, "ended": False, "src": "u.mp4"},
+                    "quiz": {"detected": False},
+                    "speech_task": {"detected": False, "reason": ""},
+                }
+
+            def click_next_video(self, custom_selector="", skip_strategies=None):
+                self.page = "quiz"
+                return {"clicked": True, "via": "keyword_match", "text": "下一页"}
+
+            def submit_quiz_answer(self, selected_options=None, text_answer=""):
+                self.submitted_history.append((list(selected_options or []), text_answer))
+                return {"ok": True, "submitted": True}
+
+            def probe_feedback_and_correct_answers(self):
+                return {
+                    "has_feedback": True,
+                    "all_correct": False,
+                    "has_redo_button": True,
+                    "correct_options": ["C"],
+                    "correct_texts": [],
+                }
+
+            def click_redo_quiz(self):
+                self.redo_called += 1
+                return {"clicked": True, "label": "再做一次"}
+
+        fake = FakeUnipusBackend()
+        self.engine.web_backend = fake
+        res = self.engine.start({"mode": "web", "check_mode": False, "enable_alerts": False})
+        self.assertTrue(res["ok"])
+        self.assertTrue(self.engine.retry_with_correct_answer)
+        self.assertTrue(self.engine.skip_speech_tasks)
+
+        # 等待 _loop 自动跳过语音输入页并记录日志/复盘
+        for _ in range(30):
+            if self.engine.speech_skipped_count >= 1 and fake.page == "quiz":
+                break
+            time.sleep(0.2)
+        self.assertEqual(self.engine.speech_skipped_count, 1)
+        self.assertEqual(fake.page, "quiz")
+        self.assertTrue(any("语音输入跳过" in line for line in self.engine.get_logs(20)))
+
+        # 试做提交 ["A"] -> 自动读取系统正确答案 ["C"] -> 点重做 -> 自动修正提交 ["C"]
+        self.engine.pending_quiz = {"summary": "U校园测试题"}
+        ans = self.engine.answer_quiz({"stage": "verified", "selected_options": ["A"]})
+        self.assertTrue(ans["ok"])
+        self.assertTrue(ans["corrected"])
+        self.assertEqual(fake.redo_called, 1)
+        self.assertEqual(fake.submitted_history, [(["A"], ""), (["C"], "")])
+        self.assertEqual(ans["submitted_options"], ["C"])
+
+        # 导出的 Markdown 报告包含跳过的语音任务章节
+        exp = self.engine.control("export_report")
+        self.assertTrue(exp["ok"])
+        with open(exp["report_path"], "r", encoding="utf-8") as f:
+            md = f.read()
+        self.assertIn("跳过的语音/口语任务", md)
+        self.assertIn("Unit 1 Speaking", md)
+
 
 if __name__ == "__main__":
     unittest.main()

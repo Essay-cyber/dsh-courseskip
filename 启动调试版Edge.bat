@@ -33,6 +33,14 @@ echo 正在以调试端口 9222 + 防最小化休眠参数启动 Edge...
 echo （不影响你平时使用的 Edge；首次在该窗口登录网课后会自动保留登录态）
 echo.
 
+powershell -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:9222/json/version' -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }"
+if %errorlevel%==0 (
+    echo [提示] 调试版 Edge（9222 端口）已在运行中，无需重复打开新窗口！
+    echo 请直接在已打开的调试版 Edge 窗口中使用课程网页即可。
+    ping -n 3 127.0.0.1 >nul
+    exit /b 0
+)
+
 start "" "%EDGE_EXE%" --remote-debugging-port=9222 --user-data-dir="%PROFILE_DIR%" --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required --no-first-run
 
 ping -n 3 127.0.0.1 >nul
