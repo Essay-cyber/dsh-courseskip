@@ -168,3 +168,54 @@ test('版本升级与跨多版本聚合推送更新内容，且每个版本只�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('本地版本低于远程版本时自动推送更新提醒与跨版本更新内容，24小时内不重复', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cs-remote-upd-'));
+  try {
+    writeFileSync(join(dir, 'last-seen-version.json'), JSON.stringify({ version: '1.1.2' }), 'utf8');
+    const mockChangelog = [
+      '# 更新日志',
+      '## [1.1.5] - 2026-12-25',
+      '- 新增 U 校园适配与低版本更新推送',
+      '## [1.1.4] - 2026-12-23',
+      '- 强制网页静音切断',
+      '## [1.1.2] - 2026-12-22',
+      '- 旧版本内容',
+    ].join('\n');
+
+    let remoteVer = '1.1.5';
+    const mockFetch = async (url) => {
+      if (url.endsWith('package.json')) return JSON.stringify({ version: remoteVer });
+      return mockChangelog;
+    };
+
+    const notifier = createUpdateNotifier({
+      getStateDir: () => dir,
+      currentVersion: '1.1.2',
+      fetchText: mockFetch,
+    });
+    const res1 = await notifier.checkRemoteUpdate();
+    assert.equal(res1.hasUpdate, true);
+    assert.equal(res1.remoteVersion, '1.1.5');
+    assert.ok(res1.notes.includes('【v1.1.5】'));
+    assert.ok(res1.notes.includes('【v1.1.4】'));
+    assert.ok(!res1.notes.includes('旧版本内容'));
+
+    const notice = notifier.consumeNotice();
+    assert.ok(notice && notice.includes('发现新版本 v1.1.5'));
+
+    // 同一远程版本 24 小时内再次检查：静默抑制不重复打扰
+    const res2 = await notifier.checkRemoteUpdate();
+    assert.equal(res2.hasUpdate, true);
+    assert.equal(res2.suppressed, true);
+
+    // 远程发布更高版本 1.1.6：立刻再次推送
+    remoteVer = '1.1.6';
+    const res3 = await notifier.checkRemoteUpdate();
+    assert.equal(res3.hasUpdate, true);
+    assert.equal(res3.remoteVersion, '1.1.6');
+    assert.notEqual(res3.suppressed, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

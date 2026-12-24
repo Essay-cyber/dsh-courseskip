@@ -519,6 +519,16 @@ export function apply(ctx, config = {}) {
   if (updateNotifier.hasPendingNotice()) {
     updateNotifier.showStartupPopup();
     console.log(`[dsh-courseskip] 检测到新版本 v${updateNotifier.currentVersion}，已主动推送更新内容弹窗。`);
+  } else {
+    // 后台异步检测 GitHub 是否有更高版本，若本地版本较低则主动弹窗推送更新提醒与更新内容
+    updateNotifier
+      .checkRemoteUpdate()
+      .then((res) => {
+        if (res && res.hasUpdate && !res.suppressed) {
+          console.log(`[dsh-courseskip] 检测到远程新版本 v${res.remoteVersion}（当前 v${updateNotifier.currentVersion}），已推送更新提醒。`);
+        }
+      })
+      .catch(() => {});
   }
   console.log(`[dsh-courseskip] 插件已加载 (v${updateNotifier.currentVersion})，已注册 ${tools.length} 个刷课工具。`);
 }

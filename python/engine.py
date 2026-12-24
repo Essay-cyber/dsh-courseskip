@@ -299,6 +299,7 @@ class CourseSkipEngine:
             self.pending_quiz = None
             self._last_answered_sig = ""
             self._last_answered_at = 0.0
+            self._last_quiz_pushed_at = 0.0
             self.tracker = DurationTracker()
             self._pending_events.clear()
 
@@ -597,6 +598,7 @@ class CourseSkipEngine:
                                     "screenshot_path": shot["path"],
                                     "already_retried": True,
                                 }
+                                self._last_quiz_pushed_at = time.monotonic()
                             self.log("[试做纠错] 系统已展示正确答案但格式较复杂，已截图并点击重做，推送给 DeepSeek 照抄修改...")
                             self._push_event("quiz_detected", {"screenshot_path": shot["path"]})
                             return {
@@ -1278,6 +1280,7 @@ class CourseSkipEngine:
                                             "summary": f"桌面端画面发生显著突变（变化率 {diff * 100:.0f}%），疑似弹出随堂习题，请看图确认作答或调用 resume 继续。",
                                             "screenshot_path": shot["path"],
                                         }
+                                        self._last_quiz_pushed_at = time.monotonic()
                                     self.log(f"桌面端巡检检测到画面突变（{diff * 100:.0f}%），已暂停计时并截屏推送给 DeepSeek...")
                                     self._push_event("quiz_detected", {"screenshot_path": shot["path"]})
                                     continue
