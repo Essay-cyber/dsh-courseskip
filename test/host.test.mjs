@@ -38,7 +38,7 @@ function createMockCtx(mockAttachments) {
   };
 }
 
-test('插件元数据与 10 个工具完整注册', async () => {
+test('插件元数据与 12 个工具完整注册', async () => {
   assert.equal(pluginName, 'dsh-courseskip');
   const ctx = createMockCtx(undefined);
   apply(ctx, { checkMode: true, postVideoDelaySec: 1.5 });
@@ -51,6 +51,8 @@ test('插件元数据与 10 个工具完整注册', async () => {
     'courseskip_capture_frame',
     'courseskip_set_duration',
     'courseskip_answer_quiz',
+    'courseskip_answer_paper',
+    'courseskip_enter_quiz',
     'courseskip_control',
     'courseskip_doctor',
     'courseskip_alert',

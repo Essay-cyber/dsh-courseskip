@@ -363,11 +363,19 @@ class Win32DesktopBackend:
             hdc_window = user32.GetWindowDC(self.hwnd)
             if not hdc_window:
                 raise RuntimeError("GetWindowDC 失败")
-            hdc_mem = gdi32.CreateCompatibleDC(hdc_window)
-            hbmp = gdi32.CreateCompatibleBitmap(hdc_window, width, height)
-            old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+            hdc_mem = 0
+            hbmp = 0
+            old_obj = 0
 
             try:
+                hdc_mem = gdi32.CreateCompatibleDC(hdc_window)
+                if not hdc_mem:
+                    raise RuntimeError("CreateCompatibleDC 失败")
+                hbmp = gdi32.CreateCompatibleBitmap(hdc_window, width, height)
+                if not hbmp:
+                    raise RuntimeError("CreateCompatibleBitmap 失败")
+                old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+
                 ok = user32.PrintWindow(self.hwnd, hdc_mem, PW_RENDERFULLCONTENT)
                 if not ok:
                     ok = user32.PrintWindow(self.hwnd, hdc_mem, 0)
@@ -411,9 +419,12 @@ class Win32DesktopBackend:
                     "was_minimized": was_minimized,
                 }
             finally:
-                gdi32.SelectObject(hdc_mem, old_obj)
-                gdi32.DeleteObject(hbmp)
-                gdi32.DeleteDC(hdc_mem)
+                if hdc_mem and old_obj:
+                    gdi32.SelectObject(hdc_mem, old_obj)
+                if hbmp:
+                    gdi32.DeleteObject(hbmp)
+                if hdc_mem:
+                    gdi32.DeleteDC(hdc_mem)
                 user32.ReleaseDC(self.hwnd, hdc_window)
 
         return self._with_unminimized_silent(_do_capture)

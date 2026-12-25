@@ -15,12 +15,309 @@ import base64
 import hashlib
 import json
 import os
+import random
 import socket
 import struct
 import threading
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
+
+
+# 整卷（同页多题）识别、按题定位选项/填空框、填写和交卷共用的页面侧工具。
+# 注意：这段 JS 会被原样拼进两个不同的 evaluate 脚本，不能依赖外部变量。
+_PAPER_KIT_JS = r"""
+const __csPaperKit = (() => {
+  const norm = (s) => String(s == null ? '' : s).replace(/\u00a0/g, ' ').replace(/\r/g, '')
+    .split('\n').map((x) => x.replace(/[ \t]+/g, ' ').trim()).filter(Boolean).join('\n').trim();
+  const clsOf = (el) => {
+    try { return typeof el.className === 'string' ? el.className : (el.getAttribute && el.getAttribute('class')) || ''; }
+    catch (e) { return ''; }
+  };
+  const collectDocs = () => {
+    const docs = [document];
+    for (let i = 0; i < docs.length && i < 24; i++) {
+      const d = docs[i];
+      let frames = [];
+      try { frames = Array.from(d.querySelectorAll('iframe')); } catch (e) {}
+      for (const f of frames) {
+        try {
+          const cd = f.contentDocument;
+          if (cd && cd.documentElement && !docs.includes(cd)) docs.push(cd);
+        } catch (e) {}
+      }
+    }
+    return docs;
+  };
+  const isVisible = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    try {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const st = win.getComputedStyle(el);
+      if (st && (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')) return false;
+    } catch (e) {}
+    try {
+      const r = el.getBoundingClientRect();
+      return r.width > 2 && r.height > 2;
+    } catch (e) { return false; }
+  };
+  const excludedRe = /(?:^|[-_ ])(?:sidebar|catalog|outline|nav|menu|tree|catalog|answer-card|answer-sheet|discussion|comment|transcript|caption|subtitle|guide)(?:$|[-_ A-Z])/i;
+  const isExcluded = (el) => {
+    let p = el;
+    for (let depth = 0; p && p.nodeType === 1 && depth < 14; depth++) {
+      const tag = String(p.tagName || '').toUpperCase();
+      if (tag === 'BODY' || tag === 'HTML') break;
+      if (tag === 'ASIDE' || tag === 'NAV') return true;
+      if (excludedRe.test(clsOf(p))) return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const optionSelector = [
+    '.el-radio', '.el-checkbox', '[role="radio"]', '[role="checkbox"]', 'label', 'li',
+    '[class*="option-item"]', '[class*="optionItem"]', '[class*="option_item"]',
+    '[class*="choice-item"]', '[class*="choiceItem"]', '[class*="answer-item"]', '.option',
+  ].join(',');
+  const ancestorSelector = [
+    'label', 'li', '[role="radio"]', '[role="checkbox"]', '[class*="option"]', '[class*="Option"]',
+    '[class*="choice"]', '[class*="Choice"]', '[class*="answer-item"]', '[class*="answerItem"]',
+  ].join(',');
+  const optionChecked = (opt) => {
+    try { if (opt.inp && opt.inp.checked) return true; } catch (e) {}
+    const n = opt.node;
+    const txt = clsOf(n) + ' ' + clsOf(n.parentElement);
+    if (/(^|\s)(is-checked|checked|is-active|active|selected|is-selected|is-check)(\s|$)/.test(txt)) return true;
+    try {
+      if (n.getAttribute('aria-checked') === 'true' || n.getAttribute('aria-selected') === 'true') return true;
+    } catch (e) {}
+    return false;
+  };
+  const extractOptions = (container) => {
+    const inputNodes = [];
+    const inputMap = new Map();
+    let inputs = [];
+    try { inputs = Array.from(container.querySelectorAll('input[type="radio"],input[type="checkbox"]')); } catch (e) {}
+    for (const inp of inputs) {
+      let node = null;
+      try { node = inp.closest(ancestorSelector); } catch (e) {}
+      if (!node || node === container || !container.contains(node)) node = inp.parentElement;
+      if (!node || node === container || !container.contains(node)) continue;
+      if (!isVisible(node) || isExcluded(node)) continue;
+      if (!inputNodes.includes(node)) {
+        inputNodes.push(node);
+        inputMap.set(node, inp);
+      }
+    }
+    let nodes = inputNodes;
+    if (nodes.length < 2) {
+      let raw = [];
+      try { raw = Array.from(container.querySelectorAll(optionSelector)).filter((n) => n !== container && isVisible(n) && !isExcluded(n)); } catch (e) {}
+      const deep = raw.filter((n) => !raw.some((o) => o !== n && n.contains(o)));
+      nodes = deep;
+    }
+    const out = [];
+    const seenLabels = new Set();
+    for (let i = 0; i < nodes.length && out.length < 14; i++) {
+      const node = nodes[i];
+      let rawText = '';
+      try { rawText = norm(node.innerText || node.textContent || '').replace(/\n+/g, ' ').trim(); } catch (e) {}
+      if (rawText.length > 300) continue;
+      if (!rawText) {
+        // 判断题选项可能只有图标字体（√ / ×）没有文字，例如雨课堂：
+        // <label class="el-radio"><i class="el-icon-check"></i></label>。补成“对/错”避免整题漏识别。
+        let iconCls = '';
+        try {
+          const icon = node.querySelector('i, svg, [class*="icon"]');
+          iconCls = icon ? clsOf(icon) : '';
+          if (!iconCls) {
+            const html = String(node.innerHTML || '').slice(0, 1600);
+            if (/icon-check|check-mark|√|✓|✔/.test(html)) iconCls = 'el-icon-check';
+            else if (/icon-close|icon-cross|close-mark|×|✗|✕/.test(html)) iconCls = 'el-icon-close';
+          }
+        } catch (e) {}
+        if (/check/i.test(iconCls) && !/close|uncheck/i.test(iconCls)) rawText = '对';
+        else if (/close|cross/i.test(iconCls)) rawText = '错';
+        else continue;
+      }
+      let label = String.fromCharCode(65 + out.length);
+      let text = rawText;
+      let m = rawText.match(/^([A-Ha-h])(?:[\.、．:：\)）]\s*|\s+)(.*)$/s);
+      if (!m && /^[A-Ha-h]$/.test(rawText)) { m = [rawText, rawText, '']; }
+      if (m) {
+        label = m[1].toUpperCase();
+        text = String(m[2] || '').trim();
+      }
+      if (seenLabels.has(label)) continue;
+      seenLabels.add(label);
+      let inp = inputMap.get(node) || null;
+      if (!inp) {
+        try { inp = node.matches('input[type="radio"],input[type="checkbox"]') ? node : node.querySelector('input[type="radio"],input[type="checkbox"]'); } catch (e) {}
+      }
+      const opt = { label, text, rawText, node, inp };
+      opt.checked = optionChecked(opt);
+      out.push(opt);
+    }
+    return out;
+  };
+  const extractTextInputs = (container) => {
+    let list = [];
+    try { list = Array.from(container.querySelectorAll('textarea, input[type="text"], input[type="number"], input:not([type])')); } catch (e) {}
+    return list.filter((inp) => {
+      if (!isVisible(inp) || isExcluded(inp) || inp.disabled || inp.readOnly) return false;
+      const hint = clsOf(inp) + ' ' + (inp.getAttribute('placeholder') || '') + ' ' + (inp.getAttribute('name') || '');
+      return !/(search|搜索|comment|评论|chat|消息)/i.test(hint);
+    });
+  };
+  const hasVisualMedia = (container) => {
+    let media = [];
+    try { media = Array.from(container.querySelectorAll('img, canvas, video')); } catch (e) {}
+    return media.some((el) => {
+      if (!isVisible(el)) return false;
+      try {
+        const r = el.getBoundingClientRect();
+        if (el.tagName === 'IMG') return r.width >= 60 && r.height >= 40;
+        return r.width >= 120 && r.height >= 100;
+      } catch (e) { return false; }
+    });
+  };
+  const detectType = (text, opts, ti) => {
+    const head = text.slice(0, 160);
+    if (/多选题|多项选择|不定项/.test(head)) return 'multiple';
+    if (/单选题|单项选择/.test(head)) return 'single';
+    if (/判断题|判断正误/.test(head)) return 'judge';
+    if (/填空题|填空/.test(head)) return 'fill';
+    if (/简答题|论述题|问答题|名词解释|计算题|编程题|综合题|应用题|案例分析/.test(head)) return 'text';
+    if (opts.length >= 2) {
+      const hasCheck = opts.some((o) => o.inp && o.inp.type === 'checkbox') || opts.some((o) => /checkbox/i.test(clsOf(o.node)));
+      return hasCheck ? 'multiple' : 'single';
+    }
+    return ti.length ? 'fill' : 'text';
+  };
+  const questionSelector = [
+    '.subject-item', '[class*="subject-item"]', '[class*="subjectItem"]',
+    '.question-item', '[class*="question-item"]', '[class*="questionItem"]',
+    '[class*="exam-question"]', '[class*="paper-question"]', '[class*="quiz-question"]',
+    '.problem-item', '[class*="problem-item"]', '.exercise-item', '[class*="exercise-item"]',
+    '.topic-item', '[class*="topic-item"]', '.quiz-item', '[class*="TiMu"]',
+    '[data-question-id]', '[data-questionid]', '[data-qid]', '.question', '.subject',
+  ].join(',');
+  const scanQuestions = () => {
+    const docs = collectDocs();
+    const typeRe = /(单选题|多选题|判断题|填空题|简答题|论述题|问答题|名词解释|计算题|编程题|综合题|应用题|案例分析题|单项选择|多项选择)/g;
+    const valid = [];
+    const seenEls = new Set();
+    for (const d of docs) {
+      let nodes = [];
+      try { nodes = Array.from(d.querySelectorAll(questionSelector)); } catch (e) {}
+      for (const el of nodes) {
+        if (seenEls.has(el)) continue;
+        seenEls.add(el);
+        const tag = String(el.tagName || '').toUpperCase();
+        if (tag === 'BODY' || tag === 'HTML') continue;
+        if (!isVisible(el) || isExcluded(el)) continue;
+        const text = norm(el.innerText || '');
+        if (text.length < 8 || text.length > 9000) continue;
+        const opts = extractOptions(el);
+        const ti = extractTextInputs(el);
+        const markers = text.match(typeRe) || [];
+        if (markers.length > 1) continue;
+        const head = text.slice(0, 180);
+        const looksNumbered = /^(\d+\s*[\.、．)]|[（(]\s*\d+\s*[)）])/.test(text);
+        const textMarker = /填空|简答|论述|问答|名词|计算|编程|综合|应用|案例/.test(head);
+        const isChoice = opts.length >= 2;
+        const isTextQ = ti.length > 0 && textMarker;
+        if (!isChoice && !isTextQ) continue;
+        if (!isChoice && !markers.length && !looksNumbered) continue;
+        const type = detectType(text, opts, ti);
+        valid.push({ el, text, opts, ti, type });
+      }
+    }
+    const leaves = valid.filter((v) => !valid.some((o) => o !== v && v.el.contains(o.el)));
+    const records = [];
+    const seenKeys = new Set();
+    for (const v of leaves) {
+      const lines = v.text.split('\n').map((x) => x.replace(/[ \t]+/g, ' ').trim()).filter(Boolean);
+      let stemEnd = -1;
+      const firstLabel = v.opts.length ? v.opts[0].label : '';
+      if (firstLabel) {
+        let re = null;
+        try { re = new RegExp('^' + firstLabel + '(?:[\\s\\.、．:：\\)）]|$)'); } catch (e) {}
+        for (let i = 1; i < lines.length; i++) {
+          if (re && re.test(lines[i])) { stemEnd = i; break; }
+        }
+      }
+      if (stemEnd < 0 && v.opts.length && v.opts[0].rawText && v.opts[0].rawText.length < 80) {
+        for (let i = 1; i < lines.length; i++) {
+          // 只接受整行相等：图标判断题的 rawText 是单字“对/错”，若用 startsWith，
+          // 题干恰好以“对/错”开头（如“对引用的操作…”）会被误当成选项行而截掉题干。
+          if (lines[i] === v.opts[0].rawText) { stemEnd = i; break; }
+        }
+      }
+      const stem = stemEnd > 0 ? lines.slice(0, stemEnd).join('\n').trim() : v.text;
+      const key = (stem + '|' + v.opts.map((o) => o.label + o.text).join('|')).replace(/\s+/g, '').slice(0, 360);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      records.push({
+        el: v.el, text: v.text, opts: v.opts, ti: v.ti, type: v.type, stem,
+        media: hasVisualMedia(v.el),
+      });
+    }
+    records.forEach((r, i) => { r.index = i + 1; });
+    return records;
+  };
+  const publicRecord = (r) => {
+    const options = r.opts.map((o) => {
+      const checked = optionChecked(o);
+      return { label: o.label, text: o.text, checked: !!checked };
+    });
+    let values = [];
+    try { values = r.ti.map((inp) => String(inp.value || '').trim()); } catch (e) {}
+    return {
+      index: r.index,
+      type: r.type,
+      stem: r.stem,
+      options,
+      blanks: r.ti.length,
+      current_text_values: values.filter((x) => x.length > 0),
+      current_selection: options.filter((o) => o.checked).map((o) => o.label),
+      answered: options.some((o) => o.checked) || values.some((x) => x.length > 0),
+      has_visual_media: !!r.media,
+    };
+  };
+  const paper = () => {
+    const docs = collectDocs();
+    const records = scanQuestions();
+    const questions = records.map(publicRecord);
+    const allText = docs.map((d) => { try { return d.body ? d.body.innerText || '' : ''; } catch (e) { return ''; } }).join('\n');
+    let expected = 0;
+    let m = allText.match(/\/\s*(\d+)\s*题/);
+    if (!m) m = allText.match(/(?:共|总共|共计)\s*(\d+)\s*(?:道)?(?:小)?题/);
+    if (m) expected = parseInt(m[1], 10) || 0;
+    let submitLabel = '';
+    try {
+      const btns = docs.flatMap((d) => Array.from(d.querySelectorAll('button, [role="button"], .el-button, a')))
+        .filter((el) => isVisible(el) && !isExcluded(el) && !el.disabled);
+      for (const want of ['交卷', '提交试卷', '提交答卷', '完成考试']) {
+        const hit = btns.find((el) => norm(el.innerText || el.textContent || '').replace(/\s+/g, '') === want);
+        if (hit) { submitLabel = want; break; }
+      }
+    } catch (e) {}
+    const isPaper = questions.length >= 2;
+    return {
+      is_paper: isPaper,
+      question_count: questions.length,
+      expected_count: expected,
+      incomplete: isPaper && expected > 0 && questions.length < expected,
+      questions,
+      submit_label: submitLabel,
+      fingerprint: questions.map((q) => String(q.index) + ':' + q.stem.replace(/\s+/g, '').slice(0, 28)).join('|').slice(0, 1200),
+    };
+  };
+  return { norm, clsOf, collectDocs, isVisible, isExcluded, sleep, optionChecked, scanQuestions, publicRecord, paper };
+})();
+"""
 
 
 class SimpleWebSocket:
@@ -152,6 +449,10 @@ class WebCDPBackend:
         self._keepalive_active: bool = True
         self._force_mute: bool = False
         self._mute_script_id: Optional[str] = None
+        # 拟人化：真实鼠标轨迹 + 随机按压时长（由引擎按 humanize 开关同步）
+        self.humanize: bool = True
+        self._mouse_x: Optional[float] = None
+        self._mouse_y: Optional[float] = None
 
     @staticmethod
     def list_tabs(cdp_port: int = 9222, keyword: str = "") -> List[Dict[str, Any]]:
@@ -239,33 +540,71 @@ class WebCDPBackend:
                 self.ws.close()
                 self.ws = None
 
-    def _send_raw(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _send_raw(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
         if self.ws is None:
             raise RuntimeError("尚未连接网页端 CDP 标签页")
         self._cmd_id += 1
         cid = self._cmd_id
-        self.ws.send_text(json.dumps({"id": cid, "method": method, "params": params or {}}))
-        while True:
-            raw = self.ws.recv_text()
-            msg = json.loads(raw)
-            if msg.get("id") == cid:
-                if "error" in msg:
-                    raise RuntimeError(f"CDP {method} 失败: {msg['error']}")
-                return msg.get("result", {})
+        prev_timeout = self.ws.sock.gettimeout()
+        eff_timeout = max(2.0, float(timeout)) if timeout is not None else max(8.0, float(prev_timeout or 8.0))
+        deadline = time.monotonic() + eff_timeout
+        try:
+            self.ws.sock.settimeout(eff_timeout)
+            self.ws.send_text(json.dumps({"id": cid, "method": method, "params": params or {}}))
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"CDP {method} 响应超时（>{eff_timeout:.1f}s）")
+                self.ws.sock.settimeout(max(0.5, rem))
+                raw = self.ws.recv_text()
+                msg = json.loads(raw)
+                if msg.get("id") == cid:
+                    if "error" in msg:
+                        raise RuntimeError(f"CDP {method} 失败: {msg['error']}")
+                    return msg.get("result", {})
+        finally:
+            if self.ws is not None:
+                try:
+                    self.ws.sock.settimeout(prev_timeout)
+                except Exception:
+                    pass
 
-    def send(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """线程安全的 CDP 请求，遇到断线/超时自动尝试重连一次。"""
+    def send(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+        retry_on_timeout: bool = True,
+    ) -> Dict[str, Any]:
+        """线程安全的 CDP 请求：断线自动重连一次，超时按需决定是否重发以避免有副作用脚本被重复执行。"""
         with self._ws_lock:
             if self.ws is None and (self._last_tab_id or self._last_keyword or self.target):
                 self.reconnect()
             try:
-                return self._send_raw(method, params)
-            except (ConnectionError, OSError, TimeoutError, socket.timeout):
+                return self._send_raw(method, params, timeout=timeout)
+            except (TimeoutError, socket.timeout):
+                if not retry_on_timeout:
+                    raise
+                self.reconnect()
+                return self._send_raw(method, params, timeout=timeout)
+            except (ConnectionError, OSError):
                 # 自动重连一次
                 self.reconnect()
-                return self._send_raw(method, params)
+                return self._send_raw(method, params, timeout=timeout)
 
-    def evaluate(self, expression: str, await_promise: bool = True) -> Any:
+    def evaluate(
+        self,
+        expression: str,
+        await_promise: bool = True,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        # awaitPromise 脚本可能包含页面操作副作用，超时不盲目重连重跑；同时给予足够响应时间避免长脚本误超时
+        eff_timeout = timeout if timeout is not None else (20.0 if await_promise else 10.0)
         res = self.send(
             "Runtime.evaluate",
             {
@@ -273,6 +612,8 @@ class WebCDPBackend:
                 "returnByValue": True,
                 "awaitPromise": await_promise,
             },
+            timeout=eff_timeout,
+            retry_on_timeout=False,
         )
         if "exceptionDetails" in res:
             desc = res["exceptionDetails"].get("text", "JS execution error")
@@ -580,14 +921,46 @@ class WebCDPBackend:
             return False
 
     def dispatch_mouse_click(self, x: float, y: float) -> bool:
-        """通过 CDP Input.dispatchMouseEvent 发送真实硬件级鼠标点击，用于 DOM .click() 失效时的强力兜底。"""
+        """通过 CDP Input.dispatchMouseEvent 发送受信任的鼠标点击。
+
+        humanize 开启时模拟人手：从上一位置沿带随机抖动的贝塞尔曲线分步移动到目标，
+        随机按压时长，而不是瞬移+固定 0ms 点击。"""
         try:
             cx, cy = float(x), float(y)
             if cx <= 0 or cy <= 0:
                 return False
+            if not self.humanize:
+                self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy, "button": "none"})
+                self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+                self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+                self._mouse_x, self._mouse_y = cx, cy
+                return True
+            sx, sy = self._mouse_x, self._mouse_y
+            if sx is None or sy is None:
+                # 首次点击：从目标附近一个随机起点出发
+                sx = cx + random.uniform(-220.0, 220.0)
+                sy = cy + random.uniform(-160.0, 160.0)
+            steps = random.randint(9, 16)
+            ctrl_x = (sx + cx) / 2.0 + random.uniform(-60.0, 60.0)
+            ctrl_y = (sy + cy) / 2.0 + random.uniform(-45.0, 45.0)
+            for i in range(1, steps + 1):
+                t = i / float(steps)
+                # 二次贝塞尔：sx,sy → ctrl → cx,cy，末步前叠加微抖
+                px = (1 - t) ** 2 * sx + 2 * (1 - t) * t * ctrl_x + t ** 2 * cx
+                py = (1 - t) ** 2 * sy + 2 * (1 - t) * t * ctrl_y + t ** 2 * cy
+                if i < steps:
+                    px += random.uniform(-2.5, 2.5)
+                    py += random.uniform(-2.0, 2.0)
+                self.send("Input.dispatchMouseEvent", {
+                    "type": "mouseMoved", "x": round(px, 1), "y": round(py, 1), "button": "none",
+                })
+                time.sleep(random.uniform(0.008, 0.024))
             self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy, "button": "none"})
+            time.sleep(random.uniform(0.05, 0.14))
             self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+            time.sleep(random.uniform(0.055, 0.13))
             self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+            self._mouse_x, self._mouse_y = cx, cy
             return True
         except Exception:
             return False
@@ -679,6 +1052,7 @@ class WebCDPBackend:
         (() => {{
           const autoMute = {mute_flag};
           const targetRate = {safe_rate};
+          {_PAPER_KIT_JS}
           const collectDocs = (root, out = []) => {{
             if (!root || out.includes(root)) return out;
             out.push(root);
@@ -688,9 +1062,26 @@ class WebCDPBackend:
             return out;
           }};
           const docs = collectDocs(document);
+          const isElDisplayed = (el) => {{
+            let cur = el;
+            while (cur && cur.nodeType === 1) {{
+              const win = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+              const st = win.getComputedStyle(cur);
+              if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+              cur = cur.parentElement;
+            }}
+            return true;
+          }};
+          const isQuizOrExamUrl = /\\/(quiz|exam|homework|exercise|test|assessment)(\\/|\\?|$)/i.test(location.pathname + location.search);
           const videos = docs.flatMap(d => Array.from(d.querySelectorAll('video'))).filter(v => {{
+            if (!isElDisplayed(v)) return false;
             const rect = v.getBoundingClientRect();
-            return (rect.width > 50 && rect.height > 50) || v.readyState > 0 || v.currentSrc;
+            if (rect.width > 50 && rect.height > 50) return true;
+            // 仅在非测验/考试 URL 且页面疑似最小化（viewport 极小）时，才允许用 readyState 兜底
+            if (!isQuizOrExamUrl && (window.innerWidth < 200 || window.innerHeight < 200)) {{
+              return v.readyState > 0 || Boolean(v.currentSrc);
+            }}
+            return false;
           }});
           let videoInfo = null;
           let mainVideo = null;
@@ -731,10 +1122,7 @@ class WebCDPBackend:
           }}
 
           const isVisible = (el) => {{
-            if (!el) return false;
-            const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-            const style = win.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+            if (!el || !isElDisplayed(el)) return false;
             const r = el.getBoundingClientRect();
             return r.width > 4 && r.height > 4;
           }};
@@ -754,40 +1142,247 @@ class WebCDPBackend:
             }}
           }}
 
-          // 跨同源 iframe 检测可见习题（视频播放中严格排除讲稿/知识导引/讨论区误判）
+          // 跨同源 iframe 排除讲稿/知识导引/讨论区/左侧目录导航区，杜绝把目录树文字误判为当前页题目或录音按钮
           const isDiscussionOrGuide = (el) => {{
+            const tag = (el.tagName || '').toLowerCase();
+            if (tag === 'aside' || tag === 'nav') return true;
             const cls = (typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')).toLowerCase();
-            if (/comment|discuss|guide|transcript|caption|subtitle|outline|catalog|sidebar|menu/.test(cls)) return true;
+            if (/comment|discuss|guide|transcript|caption|subtitle|outline|catalog|sidebar|menu|chapter-list|unit-list|tree/.test(cls)) return true;
             return false;
           }};
-          const inputs = docs.flatMap(d => Array.from(d.querySelectorAll('input[type="radio"], input[type="checkbox"]'))).filter(el => {{
-            if (!isVisible(el)) return false;
-            let p = el.parentElement;
-            while (p && p !== el.ownerDocument.body) {{
-              if (isDiscussionOrGuide(p)) return false;
+          const isInExcludedZone = (el) => {{
+            let p = el;
+            while (p && p !== (el.ownerDocument && el.ownerDocument.body)) {{
+              if (isDiscussionOrGuide(p)) return true;
               p = p.parentElement;
             }}
+            return false;
+          }};
+
+          // 过滤出未禁用、未只读、且不在导航/讨论区的真实可作答单选/复选框（兼容 ElementUI/雨课堂/U校园自定义选项组件）
+          const allVisibleInputs = docs.flatMap(d => Array.from(d.querySelectorAll(
+            'input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"], .el-radio, .el-checkbox'
+          ))).filter(el => {{
+            return isVisible(el) && !isInExcludedZone(el);
+          }});
+          const inputs = allVisibleInputs.filter(el => {{
+            if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') return false;
+            const cls = (typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')).toLowerCase();
+            if (/is-disabled|disabled/.test(cls)) return false;
+            const innerInp = el.querySelector && el.querySelector('input[type="radio"], input[type="checkbox"]');
+            if (innerInp && (innerInp.disabled || innerInp.readOnly)) return false;
             return true;
           }});
           const videoPlaying = Boolean(videoInfo && videoInfo.found && !videoInfo.paused && !videoInfo.ended);
-          const quizContainers = docs.flatMap(d => Array.from(d.querySelectorAll(
-            '.quiz, .question, .exam, [class*="quiz"], [class*="Question"], [class*="TiMu"], [role="dialog"], [class*="modal"], [class*="popup"]'
-          ))).filter(el => {{
-            if (!isVisible(el) || isDiscussionOrGuide(el)) return false;
-            const hasOptionInput = Boolean(el.querySelector('input[type="radio"], input[type="checkbox"]'));
-            if (videoPlaying && !hasOptionInput) {{
-              const btnTxt = Array.from(el.querySelectorAll('button, [role="button"]')).map(b => (b.innerText || '').trim()).join(' ');
-              if (!/(提交|作答|确定|继续播放)/.test(btnTxt)) return false;
+
+          // 最高优先级：检测安全核验 / 人机验证码弹窗（穿透同源 iframe、Shadow DOM 以及跨域验证码 iframe）
+          // 严格区分高确定性弹窗提示词与宽泛术语，避免把网络安全课程正文里的“安全验证/人机验证”误判为弹窗
+          let securityCheck = {{ detected: false, reason: '' }};
+          {{
+            const strictSecPattern = /(请完成安全核验|请完成安全验证|按住[“"']?起[”"']?点|请从[“"']?起[”"']?点开始|向右滑动完成|滑动拼图|拖动滑块|点击完成验证|verify\\s+you\\s+are\\s+human|security\\s+verification)/i;
+            const looseSecPattern = /(安全核验|安全验证|人机验证|行为验证|图形验证码)/i;
+            const isOverlayLike = (el) => {{
+              let cur = el;
+              for (let d = 0; cur && cur.nodeType === 1 && d < 8; d++) {{
+                const role = String(cur.getAttribute && cur.getAttribute('role') || '').toLowerCase();
+                const cls = (typeof cur.className === 'string' ? cur.className : ((cur.getAttribute && cur.getAttribute('class')) || '')).toLowerCase();
+                const idStr = String(cur.id || '').toLowerCase();
+                if (role === 'dialog' || role === 'alertdialog') return true;
+                if (/(modal|dialog|popup|captcha|geetest|nc_wrapper|tcaptcha|security-verify|security-check|verify-box|verify-mask)/.test(cls + ' ' + idStr)) return true;
+                try {{
+                  const win = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+                  const st = win.getComputedStyle(cur);
+                  if ((st.position === 'fixed' || st.position === 'absolute') && (Number(st.zIndex) || 0) >= 100) return true;
+                }} catch (e) {{}}
+                cur = cur.parentElement;
+              }}
+              return false;
+            }};
+            const secRoots = [...docs];
+            for (const d of docs) {{
+              try {{
+                for (const host of Array.from(d.querySelectorAll('*'))) {{
+                  if (host.shadowRoot) secRoots.push(host.shadowRoot);
+                }}
+              }} catch (e) {{}}
             }}
-            const txt = (el.innerText || '').trim();
-            return txt.length >= 8 && (hasOptionInput || /[A-D][\\.、]\\s*\\S/.test(txt));
-          }});
+            const secNodes = secRoots.flatMap(r => Array.from(r.querySelectorAll(
+              '[role="dialog"], [class*="modal"], [class*="dialog"], [class*="popup"], [class*="captcha"], [class*="verify"], [class*="security"], [class*="geetest"], [class*="nc_wrapper"], [class*="tcaptcha"], [id*="captcha"], h1, h2, h3, h4, p, div'
+            ))).filter(el => {{
+              if (!isVisible(el) || isInExcludedZone(el)) return false;
+              const cls = (typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')).toLowerCase();
+              const idStr = String(el.id || '').toLowerCase();
+              const txt = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+              if (txt.length >= 4 && txt.length <= 260) {{
+                if (strictSecPattern.test(txt)) return true;
+                if (looseSecPattern.test(txt) && isOverlayLike(el)) return true;
+              }}
+              const rect = el.getBoundingClientRect();
+              if (rect.width >= 160 && rect.height >= 80 && /(captcha|geetest|nc_wrapper|tcaptcha|security-verify|security-check)/.test(cls + ' ' + idStr)) {{
+                return true;
+              }}
+              return false;
+            }});
+            // 跨域验证码 iframe 兜底（无法读 contentDocument，但可检查 iframe 自身的 src/id/class/尺寸）
+            const secIframe = docs.flatMap(d => Array.from(d.querySelectorAll('iframe'))).find(f => {{
+              if (!isVisible(f)) return false;
+              const rect = f.getBoundingClientRect();
+              if (rect.width < 180 || rect.height < 120) return false;
+              const meta = (
+                String(f.src || '') + ' ' + String(f.id || '') + ' ' + String(f.title || '') + ' ' +
+                (typeof f.className === 'string' ? f.className : '')
+              ).toLowerCase();
+              return /(captcha|tcaptcha|geetest|yidun|dun\\.163|aliyun.*verify|security|verifycode|waf|challenge)/.test(meta);
+            }});
+            if (secNodes.length > 0 || secIframe) {{
+              let bestTxt = '检测到安全核验 / 人机验证弹窗';
+              if (secNodes.length > 0) {{
+                secNodes.sort((a, b) => ((a.innerText || '').trim().length || 999) - ((b.innerText || '').trim().length || 999));
+                bestTxt = (secNodes[0].innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80) || bestTxt;
+              }} else if (secIframe) {{
+                bestTxt = '检测到跨域安全核验 / 人机验证弹窗（iframe）';
+              }}
+              securityCheck = {{
+                detected: true,
+                reason: bestTxt,
+              }};
+              if (videoInfo) {{
+                videoInfo.found = false;
+                videoInfo.duration = 0;
+                videoInfo.remaining = 0;
+              }}
+            }}
+          }}
+
+          // 优先检测考试/测验/作业入口封面页（先于 quizContainers，防止入口页外层 .exam/.quiz 容器抢跑误判为正在做题）
+          let quizEntry = {{ detected: false, is_timed_exam: false, button_text: '' }};
+          if (!securityCheck.detected && !videoPlaying && inputs.length === 0) {{
+            const entryBtnPattern = /^(开始答题|继续答题|开始考试|开始测验|进入答题|进入测验|进入作业|开始作答|Start\\s*(Quiz|Exam|Test))$/i;
+            // 雨课堂等平台的答题入口常渲染在同源 iframe 内，且按钮是 div.btn-quiz / span 而非 <button>，
+            // 因此这里跨同源 iframe 收集文本并放宽候选节点选择器（只按精确文案匹配，避免误认正文）。
+            const entryBtn = docs
+              .flatMap(d => Array.from(d.querySelectorAll('button, a, [role="button"], .el-button, [class*="btn"], [class*="button"], div, span')))
+              .find(el => {{
+                if (!isVisible(el) || isInExcludedZone(el)) return false;
+                const t = (el.innerText || '').trim().replace(/\\s+/g, '');
+                return t.length >= 2 && t.length <= 20 && entryBtnPattern.test(t);
+              }});
+            const pageTxt = docs.map(d => ((d.body && d.body.innerText) || '').slice(0, 1800)).join('\\n').slice(0, 6000);
+            const hasExamMeta = /(考生须知|考试限时|试卷分数|考试时间|答题限时)/.test(pageTxt);
+            // 点击入口后部分平台会在新标签打开独立的考试系统，先弹出“考试限时…点击开始后计时”的确认框，
+            // 主按钮文案只有一个“开始”。仅在同时出现计时/自动交卷提示时才认作确认闸门，避免误点视频控件。
+            const confirmGateCtx = /(开始计时后[^。\\n]{0,20}(退出|继续)|计时仍会继续|考试时长用尽|自动提交你的试卷|点击[“"「]?开始[”"」]?后开始计时)/.test(pageTxt);
+            const confirmBtn = confirmGateCtx
+              ? docs
+                  .flatMap(d => Array.from(d.querySelectorAll('button, a, [role="button"], .el-button, [class*="btn"], [class*="button"], span, div')))
+                  .find(el => {{
+                    if (!isVisible(el) || isInExcludedZone(el)) return false;
+                    const t = (el.innerText || '').trim().replace(/\\s+/g, '');
+                    return /^(开始|立即开始|开始考试|确认开始)$/.test(t);
+                  }})
+              : null;
+            if (confirmBtn) {{
+              quizEntry = {{
+                detected: true,
+                is_timed_exam: true,
+                is_confirm_gate: true,
+                button_text: (confirmBtn.innerText || '').trim().slice(0, 20),
+              }};
+              if (videoInfo) {{
+                videoInfo.found = false;
+                videoInfo.duration = 0;
+                videoInfo.remaining = 0;
+              }}
+            }} else if (entryBtn || (isQuizOrExamUrl && hasExamMeta)) {{
+              quizEntry = {{
+                detected: true,
+                is_timed_exam: Boolean(hasExamMeta || /考试/.test(unitTitle || '')),
+                button_text: entryBtn ? (entryBtn.innerText || '').trim().slice(0, 20) : '',
+              }};
+              if (videoInfo) {{
+                videoInfo.found = false;
+                videoInfo.duration = 0;
+                videoInfo.remaining = 0;
+              }}
+            }}
+          }}
+
+          // 检测已完成/已交卷的只读回顾页（所有选项被禁用或无可用提交按钮，且显示已完成/已批改/我的答案/正确答案/提交成功），避免反复推送旧题
+          let completedReadonly = {{ detected: false, reason: '' }};
+          if (!securityCheck.detected && !videoInfo.found && !quizEntry.detected) {{
+            const editableTextBoxes = docs
+              .flatMap(d => Array.from(d.querySelectorAll('textarea, input[type="text"], input:not([type])')))
+              .filter(el => isVisible(el) && !isInExcludedZone(el) && !el.disabled && !el.readOnly && !/(搜索|查找|观点|评论)/.test(String(el.placeholder || '')));
+            const activeSubmitBtn = docs
+              .flatMap(d => Array.from(d.querySelectorAll('button, input[type="submit"], [role="button"]')))
+              .find(el => {{
+                if (!isVisible(el) || isInExcludedZone(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                const cls = (typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')).toLowerCase();
+                if (/is-disabled|disabled/.test(cls)) return false;
+                const t = (el.innerText || el.value || '').trim();
+                return t.length <= 16 && /^(提交|提交答案|交卷|核对答案|确认提交|Submit|Check)$/i.test(t);
+              }});
+            const hasRedoBtn = docs
+              .flatMap(d => Array.from(d.querySelectorAll('button, a, [role="button"], span')))
+              .some(el => {{
+                if (!isVisible(el) || isInExcludedZone(el)) return false;
+                const t = (el.innerText || '').trim();
+                return t.length <= 16 && /(再做一次|重做|重新作答|Try\\s*Again|Redo)/i.test(t);
+              }});
+            const mainText = docs.map(d => (d.body && d.body.innerText ? d.body.innerText.slice(0, 2200) : '')).join('\\n');
+            const hasDoneHint = /(已完成|已提交|已批改|已交卷|提交成功|查看解析|答案解析|我的答案|正确答案|我的成绩|最终成绩|本次得分|本题得分)/.test(mainText);
+            if (
+              !activeSubmitBtn
+              && !hasRedoBtn
+              && editableTextBoxes.length === 0
+              && (
+                (inputs.length === 0 && (allVisibleInputs.length >= 2 || (isQuizOrExamUrl && hasDoneHint)))
+                || (hasDoneHint && (isQuizOrExamUrl || /(我的答案|正确答案|提交成功)/.test(mainText)))
+              )
+            ) {{
+              completedReadonly = {{ detected: true, reason: '已提交/已完成的只读习题回顾页' }};
+            }}
+          }}
+
+          const quizContainers = (securityCheck.detected || quizEntry.detected || completedReadonly.detected)
+            ? []
+            : docs.flatMap(d => Array.from(d.querySelectorAll(
+                '.quiz, .question, .exam, .subject-item, .problem-item, .exercise-item, .topic-item, [class*="quiz"], [class*="Question"], [class*="TiMu"], [class*="subject"], [class*="problem"], [class*="exercise"], [class*="homework"], [role="dialog"], [class*="modal"], [class*="popup"]'
+              ))).filter(el => {{
+                if (!isVisible(el) || isInExcludedZone(el)) return false;
+                const hasOptionInput = Boolean(Array.from(el.querySelectorAll(
+                  'input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"], .el-radio, .el-checkbox, [class*="option-item"]'
+                )).some(i => isVisible(i) && !i.disabled && !/disabled/i.test(String(i.className || ''))));
+                if (videoPlaying && !hasOptionInput) {{
+                  const btnTxt = Array.from(el.querySelectorAll('button, [role="button"]')).map(b => (b.innerText || '').trim()).join(' ');
+                  if (!/(提交|作答|确定|继续播放)/.test(btnTxt)) return false;
+                }}
+                const txt = (el.innerText || '').trim();
+                return txt.length >= 8 && (hasOptionInput || /[A-D][\\.、]\\s*\\S/.test(txt));
+              }});
 
           let quiz = null;
-          if (inputs.length >= 2 || quizContainers.length > 0) {{
-            const root = quizContainers[0] || (inputs[0] && inputs[0].ownerDocument.body) || document.body;
+          if (!securityCheck.detected && !quizEntry.detected && !completedReadonly.detected && (inputs.length >= 2 || quizContainers.length > 0)) {{
+            let paperInfo = null;
+            try {{ paperInfo = __csPaperKit.paper(); }} catch (e) {{ paperInfo = null; }}
+            if (paperInfo && paperInfo.is_paper) {{
+              const firstQ = paperInfo.questions[0] || {{ options: [] }};
+              quiz = {{
+                detected: true,
+                paper: paperInfo,
+                text_preview: paperInfo.questions.map(q => q.stem).join('\\n').slice(0, 1200),
+                option_count: paperInfo.questions.reduce((n, q) => n + q.options.length, 0),
+                options: firstQ.options.slice(0, 12).map(o => (o.label + ' ' + o.text).trim()),
+                has_visual_media: paperInfo.questions.some(q => q.has_visual_media),
+              }};
+            }} else {{
+            const leafContainers = quizContainers.filter(el => !quizContainers.some(other => other !== el && el.contains(other)));
+            const bestContainer = (leafContainers.length ? leafContainers : quizContainers)
+              .slice()
+              .sort((a, b) => ((a.innerText || '').trim().length || 99999) - ((b.innerText || '').trim().length || 99999))[0];
+            const root = bestContainer || (inputs[0] && inputs[0].ownerDocument.body) || document.body;
             const options = [];
-            const labels = Array.from(root.querySelectorAll('label, li, .option, [class*="option"], [class*="Option"]')).filter(isVisible);
+            const labels = Array.from(root.querySelectorAll('label, li, .option, [class*="option"], [class*="Option"]')).filter(el => isVisible(el) && !isInExcludedZone(el));
             for (const lb of labels.slice(0, 12)) {{
               const t = (lb.innerText || '').trim().replace(/\\s+/g, ' ');
               if (t && t.length <= 200) options.push(t);
@@ -808,12 +1403,13 @@ class WebCDPBackend:
               options: options.slice(0, 10),
               has_visual_media: hasVisualMedia,
             }};
+            }}
           }} else {{
             quiz = {{ detected: false }};
           }}
 
-          // 仅在确认未弹出习题时，才自动拉起意外暂停的视频，避免随堂测验弹窗被强行播放覆盖
-          if (!quiz.detected && mainVideo && mainVideo.paused && !mainVideo.ended && !mainNearEnd && videoInfo.duration > 0) {{
+          // 仅在确认无安全核验、未弹出习题、非入口页且非只读回顾页时，才自动拉起意外暂停的视频
+          if (!securityCheck.detected && !quiz.detected && !quizEntry.detected && !completedReadonly.detected && mainVideo && mainVideo.paused && !mainVideo.ended && !mainNearEnd && videoInfo.duration > 0) {{
             try {{
               const p = mainVideo.play();
               if (p && typeof p.catch === 'function') {{
@@ -825,14 +1421,14 @@ class WebCDPBackend:
             }} catch (e) {{}}
           }}
 
-          // 检测需要语音输入/口语录音评测的任务页（如 U 校园口语跟读/录音题，排除普通视频与听力播放控件）
+          // 检测需要语音输入/口语录音评测的任务页（严格排除左侧目录/导航/讨论区/播放器控件）
           let speechTask = {{ detected: false, reason: '' }};
-          if (!videoPlaying) {{
+          if (!securityCheck.detected && !videoPlaying && !quizEntry.detected && !completedReadonly.detected) {{
             const speechBtnPattern = /(开始录音|点击录音|重新录音|停止录音|按住说话|语音输入|语音评测|口语评测|口语练习|开始跟读|点击跟读|开始朗读|录制音频|Start\\s*Recording|Click\\s*to\\s*Record|Hold\\s*to\\s*Speak)/i;
             const speechCandidates = docs.flatMap(d => Array.from(d.querySelectorAll(
               'button, [role="button"], a, span, div, [class*="record"], [class*="mic"], [class*="speech"], [class*="oral"], [class*="speaking"]'
             ))).filter(el => {{
-              if (!isVisible(el)) return false;
+              if (!isVisible(el) || isInExcludedZone(el)) return false;
               if (el.closest && el.closest('video, .vjs-control-bar, [class*="video-control"], [class*="player-control"]')) return false;
               const cls = (typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')).toLowerCase();
               if (/mute|volume|audio-play|listen/.test(cls)) return false;
@@ -852,6 +1448,19 @@ class WebCDPBackend:
             }}
           }}
 
+          // 检测当前小节本身是否已在主内容区顶部明确标为“已完成”（如雨课堂右上角“已完成 详情 < >”）
+          let unitCompleted = false;
+          const statusBadges = Array.from(document.querySelectorAll('span, div, button, p')).filter(el => {{
+            if (!isVisible(el) || isInExcludedZone(el)) return false;
+            const r = el.getBoundingClientRect();
+            if (r.top > 240 || r.left < 240 || r.width > 160 || r.height > 48) return false;
+            const t = (el.innerText || '').trim();
+            return /^(已完成|已学习|已看完|完成度[：:\\s]*100%)$/.test(t);
+          }});
+          if (statusBadges.length > 0) {{
+            unitCompleted = true;
+          }}
+
           let hasUnfinishedHint = false;
           const bodyHeadText = (document.body && document.body.innerText ? document.body.innerText.slice(0, 1200) : '');
           const pctMatch = bodyHeadText.match(/完成度[：:\\s]*(\\d+(?:\\.\\d+)?)%/);
@@ -863,25 +1472,170 @@ class WebCDPBackend:
             title: unitTitle || document.title || '',
             url: location.href || '',
             video: videoInfo,
+            security_check: securityCheck,
             quiz: quiz,
+            quiz_entry: quizEntry,
+            completed_readonly: completedReadonly,
             speech_task: speechTask,
+            unit_completed: unitCompleted,
             has_unfinished_hint: hasUnfinishedHint,
           }};
         }})();
         """
         return self.evaluate(js) or {}
 
+    def click_quiz_entry(self, button_text: str = "", dry_run: bool = False) -> Dict[str, Any]:
+        """点击答题/考试入口封面页上的【开始答题 / 继续答题 / 进入测验】等按钮。
+
+        支持同源 iframe（雨课堂的入口封面位于 iframe-quiz 中）以及 div/span 伪装按钮。
+        默认先触发 DOM click 让 Vue/React 处理器响应，并返回视口绝对坐标供调用方在无跳转时用真实鼠标兜底。
+        """
+        want_json = json.dumps(str(button_text or "").strip(), ensure_ascii=False)
+        dry_flag = "true" if dry_run else "false"
+        js = f"""
+        (async () => {{
+          const wantText = {want_json};
+          const dryRun = {dry_flag};
+          const collectDocs = (root, out = []) => {{
+            if (!root || out.includes(root)) return out;
+            out.push(root);
+            for (const f of Array.from(root.querySelectorAll('iframe'))) {{
+              try {{ if (f.contentDocument) collectDocs(f.contentDocument, out); }} catch (e) {{}}
+            }}
+            return out;
+          }};
+          const docs = collectDocs(document);
+          const isVisible = (el) => {{
+            if (!el) return false;
+            let cur = el;
+            while (cur && cur.nodeType === 1) {{
+              const win = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+              const st = win.getComputedStyle(cur);
+              if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+              cur = cur.parentElement;
+            }}
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+          }};
+          const isInExcludedZone = (el) => {{
+            const bad = /comment|discuss|guide|transcript|caption|subtitle|outline|catalog|sidebar|menu|chapter-list|unit-list|tree/i;
+            let p = el;
+            while (p && p !== (el.ownerDocument && el.ownerDocument.body)) {{
+              const tag = (p.tagName || '').toLowerCase();
+              if (tag === 'aside' || tag === 'nav') return true;
+              const cls = (typeof p.className === 'string' ? p.className : ((p.getAttribute && p.getAttribute('class')) || ''));
+              if (bad.test(cls)) return true;
+              p = p.parentElement;
+            }}
+            return false;
+          }};
+          const entryPattern = /^(开始答题|继续答题|开始考试|开始测验|进入答题|进入测验|进入作业|开始作答|继续作答|重新答题|Start\\s*(Quiz|Exam|Test))$/i;
+          const norm = (s) => String(s || '').replace(/\\s+/g, '').trim();
+          const wanted = norm(wantText);
+          const nodes = docs.flatMap(d => Array.from(d.querySelectorAll('button, a, [role="button"], .el-button, [class*="btn"], [class*="button"], div, span, p')));
+          const seen = new Set();
+          const cands = [];
+          for (const el of nodes) {{
+            if (seen.has(el)) continue;
+            seen.add(el);
+            if (!isVisible(el) || isInExcludedZone(el)) continue;
+            if (el.closest && el.closest('video, .vjs-control-bar, [class*="video-control"], [class*="player-control"]')) continue;
+            const t = norm(el.innerText);
+            if (t.length < 2 || t.length > 24) continue;
+            const matched = wanted ? (t === wanted || (entryPattern.test(t) && t.includes(wanted))) : entryPattern.test(t);
+            if (!matched) continue;
+            const r = el.getBoundingClientRect();
+            // 取最内层最小节点（如 span.linkkk / div.btn-quiz），点击会冒泡到挂载监听器的父节点
+            cands.push({{ el, text: t, area: r.width * r.height, w: r.width, h: r.height }});
+          }}
+          if (!cands.length) {{
+            return {{ found: false, clicked: false, reason: '未找到可点击的答题入口按钮', label: wantText || '' }};
+          }}
+          cands.sort((a, b) => a.area - b.area);
+          const best = cands[0];
+          const el = best.el;
+          const rect = el.getBoundingClientRect();
+          // 换算成顶层视口坐标，供 CDP Input.dispatchMouseEvent 真实鼠标点击兜底
+          let absLeft = rect.left;
+          let absTop = rect.top;
+          let win = el.ownerDocument && el.ownerDocument.defaultView;
+          let depth = 0;
+          while (win && win.frameElement && depth < 8) {{
+            const fr = win.frameElement.getBoundingClientRect();
+            absLeft += fr.left;
+            absTop += fr.top;
+            win = win.frameElement.ownerDocument && win.frameElement.ownerDocument.defaultView;
+            depth++;
+          }}
+          const rectInfo = {{
+            x: Math.round(absLeft + rect.width / 2),
+            y: Math.round(absTop + rect.height / 2),
+            left: Math.round(absLeft),
+            top: Math.round(absTop),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          }};
+          if (dryRun) {{
+            return {{ found: true, clicked: false, dry_run: true, label: best.text, tag: el.tagName, cls: (typeof el.className === 'string' ? el.className : '').slice(0, 60), rect: rectInfo }};
+          }}
+          try {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); }} catch (e) {{}}
+          // 等滚动稳定后重新取坐标：用 CDP Input.dispatchMouseEvent 发受信任的真实鼠标点击，
+          // 很多考试系统只认 isTrusted 事件，DOM el.click() 只会滚动、不会开始考试。
+          await new Promise(r => setTimeout(r, 350));
+          const rect2 = el.getBoundingClientRect();
+          let absLeft2 = rect2.left;
+          let absTop2 = rect2.top;
+          let win2 = el.ownerDocument && el.ownerDocument.defaultView;
+          let depth2 = 0;
+          while (win2 && win2.frameElement && depth2 < 8) {{
+            const fr2 = win2.frameElement.getBoundingClientRect();
+            absLeft2 += fr2.left;
+            absTop2 += fr2.top;
+            win2 = win2.frameElement.ownerDocument && win2.frameElement.ownerDocument.defaultView;
+            depth2++;
+          }}
+          const rectInfo2 = {{
+            x: Math.round(absLeft2 + rect2.width / 2),
+            y: Math.round(absTop2 + rect2.height / 2),
+            left: Math.round(absLeft2),
+            top: Math.round(absTop2),
+            width: Math.round(rect2.width),
+            height: Math.round(rect2.height),
+          }};
+          return {{
+            found: true,
+            clicked: false,
+            label: best.text,
+            tag: el.tagName,
+            cls: (typeof el.className === 'string' ? el.className : '').slice(0, 60),
+            rect: rectInfo2,
+            href: location.href,
+          }};
+        }})();
+        """
+        res = self.evaluate(js, await_promise=True) or {"found": False, "clicked": False, "reason": "入口按钮点击脚本未返回结果"}
+        if dry_run or not isinstance(res, dict) or not res.get("found"):
+            return res
+        rect = res.get("rect") or {}
+        x, y = rect.get("x"), rect.get("y")
+        trust_clicked = False
+        if x and y:
+            trust_clicked = self.dispatch_mouse_click(x, y)
+        res["dom_clicked"] = False
+        res["clicked"] = bool(trust_clicked)
+        res["click_method"] = "cdp-mouse" if trust_clicked else "none"
+        res["rect"] = rect
+        if trust_clicked:
+            time.sleep(1.4)
+        return res
+
     def capture_screenshot(self, out_path: str) -> Dict[str, Any]:
-        """通过 CDP 后台抓取当前标签页画面（含最小化/后台标签页防超时重试），自动压缩为 <=1280px JPEG。"""
+        """通过 CDP 后台抓取当前标签页画面（严禁调用 Page.bringToFront 以免把最小化窗口强行弹到桌面），自动压缩为 <=1280px JPEG。"""
         params = {"format": "jpeg", "quality": 78, "fromSurface": True, "optimizeForSpeed": True}
         try:
             res = self.send("Page.captureScreenshot", params)
         except Exception:
-            # 最小化或非激活标签页可能不产出 Compositor 帧导致超时：尝试激活标签页上下文并降级重试一次
-            try:
-                self.send("Page.bringToFront")
-            except Exception:
-                pass
+            # 不调用 Page.bringToFront（会强制还原最小化窗口抢焦点），仅尝试静默降级 fromSurface=False 一次
             res = self.send("Page.captureScreenshot", {"format": "jpeg", "quality": 78, "fromSurface": False, "optimizeForSpeed": True})
         b64 = res.get("data", "")
         if not b64:
@@ -961,11 +1715,26 @@ class WebCDPBackend:
           const tryClick = (rawEl, via) => {{
             const el = resolveClickable(rawEl);
             if (!isVisible(el) || isDisabled(el)) return null;
-            // 防止 <a target="_blank"> 切集时弹出多余新标签页，强制在当前页内跳转
+            // 防止 <a target="_blank"> 或 JS window.open() 在切集时弹出多余新标签页，强制在当前页内跳转
             const anchor = el.tagName === 'A' ? el : (el.closest ? el.closest('a') : null);
             if (anchor && String(anchor.getAttribute('target') || '').toLowerCase() === '_blank') {{
               try {{ anchor.setAttribute('target', '_self'); }} catch (e) {{}}
             }}
+            if (!window.__dshOrigWindowOpen) {{
+              window.__dshOrigWindowOpen = window.open;
+              try {{
+                window.open = function(u, ...rest) {{
+                  if (Date.now() < (window.__dshRedirectOpenUntil || 0)) {{
+                    if (typeof u === 'string' && u.trim() && !u.startsWith('javascript:')) {{
+                      location.href = u;
+                      return window;
+                    }}
+                  }}
+                  return window.__dshOrigWindowOpen.call(window, u, ...rest);
+                }};
+              }} catch (e) {{}}
+            }}
+            window.__dshRedirectOpenUntil = Date.now() + 3500;
             try {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); }} catch (e) {{}}
             const r = el.getBoundingClientRect();
             const cx = Math.round(r.left + r.width / 2);
@@ -1142,8 +1911,40 @@ class WebCDPBackend:
                 activeIdx = leaves.findIndex(el => isBlueHighlight(el));
               }}
 
+              // 优先选择当前节之后第一个“未完成”的目录项，跳过已经打对勾（已完成）的视频
               if (activeIdx >= 0 && activeIdx + 1 < leaves.length) {{
-                const r = tryClick(leaves[activeIdx + 1], 'sidebar_flat_next');
+                const isLeafCompleted = (el) => {{
+                  const cls = getCls(el).toLowerCase();
+                  if (/is-finish|finished|completed|done|checked/.test(cls)) return true;
+                  const icon = el.querySelector('[class*="finish"], [class*="complete"], [class*="done"], [class*="check"], .el-icon-circle-check, .el-icon-success');
+                  if (icon && isVisible(icon)) return true;
+                  // 雨课堂右侧绿色/蓝色已完成圆圈对勾 SVG（严格限定在目录项右侧 60% 之后，不误伤左侧图标）
+                  const elRect = el.getBoundingClientRect();
+                  const svgs = Array.from(el.querySelectorAll('svg, i')).filter(isVisible);
+                  for (const sv of svgs) {{
+                    const sr = sv.getBoundingClientRect();
+                    if (sr.left < elRect.left + elRect.width * 0.6) continue;
+                    const st = window.getComputedStyle(sv);
+                    const color = (st.color || '') + ' ' + (st.fill || '') + ' ' + (sv.getAttribute('fill') || '');
+                    const m = color.match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/);
+                    if (m) {{
+                      const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+                      const isGreenCheck = g >= 140 && g - r >= 25;
+                      const isBlueCheck = b >= 180 && b - r >= 40 && r < 140;
+                      if (isGreenCheck || isBlueCheck) return true;
+                    }}
+                  }}
+                  return false;
+                }};
+                let nextIdx = -1;
+                for (let j = activeIdx + 1; j < leaves.length; j++) {{
+                  if (!isLeafCompleted(leaves[j])) {{
+                    nextIdx = j;
+                    break;
+                  }}
+                }}
+                if (nextIdx < 0) nextIdx = activeIdx + 1;
+                const r = tryClick(leaves[nextIdx], 'sidebar_flat_next');
                 if (r) return r;
               }}
             }}
@@ -1182,6 +1983,359 @@ class WebCDPBackend:
         """
         return self.evaluate(js) or {"clicked": False, "reason": "evaluate 返回空"}
 
+    def submit_whole_paper(
+        self,
+        answers: List[Dict[str, Any]],
+        submit: bool = True,
+    ) -> Dict[str, Any]:
+        """整卷作答：按题号定位每道题的容器→逐题勾选/填空→回读校验→点交卷并处理确认框。"""
+        if getattr(self, "ws", None) is None:
+            return {"ok": False, "stage": "connect", "error": "网页端尚未连接"}
+        answers_json = json.dumps(answers or [], ensure_ascii=True)
+        apply_body = r"""
+  const kit = __csPaperKit;
+  const sleep = kit.sleep;
+  const answers = __ANSWERS__;
+  const __csPaceOn = __PACE_ON__;
+  const __pace = (a, b) => __csPaceOn ? Math.round(a + Math.random() * (b - a)) : a;
+  if (!Array.isArray(answers) || !answers.length) return { ok: false, error: 'answers 为空：整卷作答必须提供每一题的答案' };
+  const before = kit.scanQuestions();
+  if (before.length < 2) return { ok: false, error: '当前页面未识别到整卷多题（识别到 ' + before.length + ' 题）' };
+  const byIndex = new Map(before.map((r) => [r.index, r]));
+  const expectations = [];
+  const errors = [];
+  const seen = new Set();
+  for (const ans of answers) {
+    if (!ans || typeof ans !== 'object') { errors.push('answers 中存在非对象项'); continue; }
+    const rawIndex = ans.index !== undefined ? ans.index : (ans.question_index !== undefined ? ans.question_index : ans.question_number);
+    const idx = Number(rawIndex);
+    if (!Number.isFinite(idx) || !Number.isInteger(idx)) { errors.push('答案缺少有效题号 index: ' + JSON.stringify(ans).slice(0, 80)); continue; }
+    if (seen.has(idx)) { errors.push('第' + idx + '题重复作答'); continue; }
+    seen.add(idx);
+    const rec = byIndex.get(idx);
+    if (!rec) { errors.push('第' + idx + '题在页面上不存在（页面共 ' + before.length + ' 题）'); continue; }
+    if (rec.opts.length >= 2) {
+      let rawSel = ans.selected_options;
+      if (rawSel === undefined || rawSel === null) rawSel = [];
+      if (!Array.isArray(rawSel)) rawSel = [rawSel];
+      const wanted = rawSel.map((x) => String(x == null ? '' : x).trim()).filter((x) => x.length > 0);
+      if (!wanted.length) { errors.push('第' + idx + '题是选择题，但 selected_options 为空'); continue; }
+      if ((rec.type === 'single' || rec.type === 'judge') && wanted.length > 1) {
+        errors.push('第' + idx + '题是单选题/判断题，只允许选 1 项，收到 ' + wanted.length + ' 项');
+        continue;
+      }
+      const desired = [];
+      let bad = false;
+      for (const w of wanted) {
+        let hit = null;
+        const lm = w.match(/^([A-Ha-h])(?:\s*$|[\.、．:：\)）]\s*.*$)/);
+        if (lm) {
+          const letter = lm[1].toUpperCase();
+          hit = rec.opts.find((o) => o.label === letter) || null;
+        }
+        if (!hit) {
+          const wl = w.replace(/\s+/g, '').toLowerCase();
+          hit = rec.opts.find((o) => {
+            const t = String(o.text || '').replace(/\s+/g, '').toLowerCase();
+            return t && (t === wl || t.includes(wl) || wl.includes(t));
+          }) || null;
+        }
+        if (!hit) { errors.push('第' + idx + '题找不到选项「' + w + '」'); bad = true; continue; }
+        if (!desired.includes(hit.label)) desired.push(hit.label);
+      }
+      if (bad) continue;
+      if (rec.type === 'multiple') {
+        for (const opt of rec.opts) {
+          if (kit.optionChecked(opt) && !desired.includes(opt.label)) {
+            try { if (opt.inp && !opt.inp.disabled) opt.inp.click(); else opt.node.click(); }
+            catch (e) { errors.push('第' + idx + '题取消选项 ' + opt.label + ' 失败: ' + e); }
+            await sleep(__pace(120, 380));
+          }
+        }
+      }
+      for (const label of desired) {
+        const opt = rec.opts.find((o) => o.label === label);
+        if (kit.optionChecked(opt)) continue;
+        try { if (opt.inp && !opt.inp.disabled) opt.inp.click(); else opt.node.click(); }
+        catch (e) { errors.push('第' + idx + '题点击选项 ' + label + ' 失败: ' + e); }
+        await sleep(__pace(220, 620));
+      }
+      expectations.push({ index: idx, kind: 'choice', labels: desired.slice().sort() });
+    } else {
+      const answerText = String(ans.text_answer === undefined || ans.text_answer === null ? '' : ans.text_answer).trim();
+      const parts = answerText.split(/\|\||\n/).map((x) => x.trim()).filter((x) => x.length > 0);
+      if (!parts.length) { errors.push('第' + idx + '题需要填写 text_answer，但为空'); continue; }
+      if (parts.length > rec.ti.length) { errors.push('第' + idx + '题给了 ' + parts.length + ' 个空的答案，页面只有 ' + rec.ti.length + ' 个输入框'); continue; }
+      for (let i = 0; i < parts.length; i++) {
+        const inp = rec.ti[i];
+        try {
+          const win = (inp.ownerDocument && inp.ownerDocument.defaultView) || window;
+          const proto = String(inp.tagName || '').toUpperCase() === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+          if (desc && desc.set) desc.set.call(inp, parts[i]); else inp.value = parts[i];
+          inp.dispatchEvent(new win.Event('input', { bubbles: true }));
+          inp.dispatchEvent(new win.Event('change', { bubbles: true }));
+          inp.dispatchEvent(new win.Event('blur', { bubbles: true }));
+        } catch (e) { errors.push('第' + idx + '题填写第 ' + (i + 1) + ' 空失败: ' + e); }
+        await sleep(__pace(140, 420));
+      }
+      expectations.push({ index: idx, kind: 'text', parts });
+    }
+    // 拟人节奏：每答完一题随机停顿，模拟真实作答耗时，避免整卷几十秒内被一次性刷完
+    await sleep(__pace(450, 1100));
+  }
+  await sleep(__pace(700, 1400));
+  const after = kit.scanQuestions();
+  const byAfter = new Map(after.map((r) => [r.index, r]));
+  const applied = [];
+  for (const exp of expectations) {
+    const rec = byAfter.get(exp.index);
+    if (!rec) { errors.push('回读校验：第' + exp.index + '题消失了'); continue; }
+    let selected = [];
+    let values = [];
+    try { values = rec.ti.map((inp) => String(inp.value || '').trim()); } catch (e) {}
+    let matched = false;
+    if (exp.kind === 'choice') {
+      selected = rec.opts.filter((o) => kit.optionChecked(o)).map((o) => o.label).sort();
+      matched = JSON.stringify(selected) === JSON.stringify(exp.labels);
+    } else {
+      const actual = [];
+      for (let i = 0; i < exp.parts.length; i++) actual.push(values[i] || '');
+      values = actual;
+      matched = exp.parts.every((v, i) => String(actual[i] || '') === v);
+    }
+    if (!matched) {
+      errors.push('第' + exp.index + '题填写后回读不一致' + (exp.kind === 'choice'
+        ? ('（期望 ' + exp.labels.join('') + '，实际 ' + (selected.join('') || '未选') + '）')
+        : '（期望文本未完整落入输入框）'));
+    }
+    applied.push({ index: exp.index, type: rec.type, selected_options: selected, text_values: values, matched });
+  }
+  return { ok: errors.length === 0 && expectations.length > 0 && applied.every((a) => a.matched), applied, errors };
+"""
+        apply_body = apply_body.replace("__PACE_ON__", "true" if self.humanize else "false")
+        apply_js = "(async () => {\n" + _PAPER_KIT_JS + apply_body.replace("__ANSWERS__", answers_json) + "\n})()"
+        paper_timeout = max(25.0, len(answers or []) * 2.5 + 15.0)
+        apply_res = self.evaluate(apply_js, timeout=paper_timeout) or {}
+        if not isinstance(apply_res, dict):
+            apply_res = {"ok": False, "errors": ["填写脚本返回非对象"]}
+        if not apply_res.get("ok"):
+            return {
+                "ok": False,
+                "stage": "apply",
+                "error": "整卷填写/回读校验失败，尚未点击交卷：" + "；".join(str(x) for x in (apply_res.get("errors") or ["未知错误"]))[:1200],
+                "applied": apply_res.get("applied") or [],
+            }
+        if not submit:
+            return {"ok": True, "stage": "apply", "submitted": False, "applied": apply_res.get("applied") or []}
+        def _paper_js(body: str) -> str:
+            return "(async () => {\n" + _PAPER_KIT_JS + body + "\n})()"
+
+        # 第一步：只定位【交卷】按钮并返回顶层视口坐标，不点击
+        locate_body = r"""
+  const kit = __csPaperKit;
+  const docs = kit.collectDocs();
+  const labelOf = (el) => {
+    try { return kit.norm(el.innerText || el.textContent || '').replace(/\s+/g, ''); } catch (e) { return ''; }
+  };
+  const toViewport = (el) => {
+    const r = el.getBoundingClientRect();
+    let absLeft = r.left, absTop = r.top;
+    let win = el.ownerDocument && el.ownerDocument.defaultView;
+    let depth = 0;
+    while (win && win.frameElement && depth < 8) {
+      const fr = win.frameElement.getBoundingClientRect();
+      absLeft += fr.left; absTop += fr.top;
+      win = win.frameElement.ownerDocument && win.frameElement.ownerDocument.defaultView;
+      depth++;
+    }
+    return { x: Math.round(absLeft + r.width / 2), y: Math.round(absTop + r.height / 2), left: Math.round(absLeft), top: Math.round(absTop), width: Math.round(r.width), height: Math.round(r.height) };
+  };
+  const visibleButtons = () => docs.flatMap((d) => {
+    try { return Array.from(d.querySelectorAll('button, [role="button"], .el-button, a')); } catch (e) { return []; }
+  }).filter((el) => {
+    try { return kit.isVisible(el) && !kit.isExcluded(el) && !el.disabled && !/disabled/i.test(kit.clsOf(el)); } catch (e) { return false; }
+  });
+  const buttons = visibleButtons();
+  let top = null;
+  let topLabel = '';
+  for (const want of ['交卷', '提交试卷', '提交答卷', '完成考试']) {
+    const hit = buttons.find((el) => labelOf(el) === want);
+    if (hit) { top = hit; topLabel = want; break; }
+  }
+  if (!top) {
+    return { found: false, reason: '未找到【交卷】按钮', visible_labels: buttons.map(labelOf).filter((x) => x && x.length <= 20).slice(0, 20) };
+  }
+  try { top.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+  await kit.sleep(420);
+  const rect = toViewport(top);
+  let domClicked = false;
+  if (__CLICK__) {
+    try { top.click(); domClicked = true; } catch (e) {}
+    await kit.sleep(380);
+  }
+  return { found: true, label: topLabel, rect, dom_clicked: domClicked, url_before: String(location.href || '') };
+"""
+        # 第二步：只定位确认框里的【确认交卷/确定】按钮并返回坐标（排除顶部的原交卷按钮）
+        confirm_body = r"""
+  const kit = __csPaperKit;
+  const docs = kit.collectDocs();
+  const topRect = __TOPRECT__;
+  const labelOf = (el) => {
+    try { return kit.norm(el.innerText || el.textContent || '').replace(/\s+/g, ''); } catch (e) { return ''; }
+  };
+  const toViewport = (el) => {
+    const r = el.getBoundingClientRect();
+    let absLeft = r.left, absTop = r.top;
+    let win = el.ownerDocument && el.ownerDocument.defaultView;
+    let depth = 0;
+    while (win && win.frameElement && depth < 8) {
+      const fr = win.frameElement.getBoundingClientRect();
+      absLeft += fr.left; absTop += fr.top;
+      win = win.frameElement.ownerDocument && win.frameElement.ownerDocument.defaultView;
+      depth++;
+    }
+    return { x: Math.round(absLeft + r.width / 2), y: Math.round(absTop + r.height / 2), left: Math.round(absLeft), top: Math.round(absTop), width: Math.round(r.width), height: Math.round(r.height) };
+  };
+  let allText = '';
+  try { allText = docs.map((d) => d.body ? (d.body.innerText || '') : '').join('\n'); } catch (e) {}
+  const hint = /确定.*?(交卷|提交)|提交后?(无法|不能|不可)|是否.*?(交卷|提交)|确认.*?(交卷|提交)/.test(allText);
+  if (!hint) return { found: false, hint: false };
+  const vis = docs.flatMap((d) => {
+    try { return Array.from(d.querySelectorAll('button, [role="button"], .el-button, a')); } catch (e) { return []; }
+  }).filter((el) => {
+    try { return kit.isVisible(el) && !kit.isExcluded(el) && !el.disabled && !/disabled/i.test(kit.clsOf(el)); } catch (e) { return false; }
+  });
+  const sameAsTop = (el) => {
+    try {
+      const rc = toViewport(el);
+      return Math.abs(rc.x - topRect.x) <= 8 && Math.abs(rc.y - topRect.y) <= 8;
+    } catch (e) { return false; }
+  };
+  let btn = null;
+  let hitLabel = '';
+  for (const want of ['交卷', '确认交卷', '确定交卷', '确认提交', '立即交卷', '确定', '确认']) {
+    const hits = vis.filter((el) => labelOf(el) === want && !sameAsTop(el));
+    if (hits.length) { btn = hits[hits.length - 1]; hitLabel = want; break; }
+  }
+  if (!btn) return { found: false, hint: true };
+  try { btn.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+  await kit.sleep(380);
+  return { found: true, hint: true, label: hitLabel, rect: toViewport(btn) };
+"""
+        if self.humanize:
+            # 整卷填完到交卷之间像人一样停顿一会儿
+            time.sleep(random.uniform(1.4, 3.6))
+        loc = self.evaluate(_paper_js(locate_body.replace("__CLICK__", "false"))) or {}
+        if not isinstance(loc, dict) or not loc.get("found"):
+            return {
+                "ok": False,
+                "stage": "submit",
+                "submitted": False,
+                "applied": apply_res.get("applied") or [],
+                "error": "已填好整卷但未能定位【交卷】按钮：" + str((loc or {}).get("reason") if isinstance(loc, dict) else loc),
+                "details": loc,
+            }
+        rect = loc.get("rect") or {}
+        url_before = str(loc.get("url_before") or "")
+        clicked_label = str(loc.get("label") or "交卷")
+        confirm_clicks: List[str] = []
+        real_clicked = False
+        try:
+            rw = float(rect.get("width") or 0)
+            rh = float(rect.get("height") or 0)
+            if rw > 2 and rh > 2:
+                real_clicked = self.dispatch_mouse_click(
+                    float(rect.get("x") or 0) + random.uniform(-0.18, 0.18) * rw,
+                    float(rect.get("y") or 0) + random.uniform(-0.18, 0.18) * rh,
+                )
+        except Exception:
+            real_clicked = False
+        time.sleep(random.uniform(0.6, 0.95))
+        dom_fallback_done = bool(real_clicked)
+        if not real_clicked:
+            # 坐标不可用时退回 DOM click 交卷
+            self.evaluate(_paper_js(locate_body.replace("__CLICK__", "true")))
+            dom_fallback_done = True
+            time.sleep(random.uniform(0.55, 0.85))
+        top_json = json.dumps(rect, ensure_ascii=True)
+        cf: Dict[str, Any] = {}
+        for round_i in range(3):
+            try:
+                cf = self.evaluate(_paper_js(confirm_body.replace("__TOPRECT__", top_json))) or {}
+            except Exception:
+                cf = {}
+            if isinstance(cf, dict) and cf.get("found"):
+                cr = cf.get("rect") or {}
+                cw = float(cr.get("width") or 0)
+                ch = float(cr.get("height") or 0)
+                if cw > 2 and ch > 2:
+                    # 确认框按钮同样用受信任的真实鼠标点击
+                    self.dispatch_mouse_click(
+                        float(cr.get("x") or 0) + random.uniform(-0.18, 0.18) * cw,
+                        float(cr.get("y") or 0) + random.uniform(-0.18, 0.18) * ch,
+                    )
+                    confirm_clicks.append(str(cf.get("label") or ""))
+                    time.sleep(random.uniform(0.8, 1.25))
+                    continue
+            # 没发现确认框：真实点击可能没被页面响应 → 第一轮退回 DOM click 再观察一次
+            if round_i == 0 and not dom_fallback_done:
+                reacted = False
+                try:
+                    st = self.probe_state() or {}
+                    now_url = str(st.get("url") or "")
+                    quiz_now = bool((st.get("quiz") or {}).get("detected"))
+                    if now_url and url_before and now_url != url_before:
+                        reacted = True
+                    if st and not quiz_now:
+                        reacted = True
+                except Exception:
+                    pass
+                if not reacted:
+                    self.evaluate(_paper_js(locate_body.replace("__CLICK__", "true")))
+                    dom_fallback_done = True
+                    time.sleep(random.uniform(0.6, 0.95))
+                    continue
+            break
+        # 等待页面真正离开作答态（URL 变化，或不再识别到可作答题目）
+        deadline = time.time() + 6.0
+        last_state: Dict[str, Any] = {}
+        left_exam = False
+        while time.time() < deadline:
+            time.sleep(0.5)
+            try:
+                last_state = self.probe_state() or {}
+            except Exception:
+                last_state = {}
+            url_now = str(last_state.get("url") or "")
+            quiz_now = bool((last_state.get("quiz") or {}).get("detected"))
+            if url_now and url_before and url_now != url_before:
+                left_exam = True
+                break
+            if not quiz_now and last_state:
+                left_exam = True
+                break
+        submit_ok = bool(confirm_clicks) or left_exam
+        result = {
+            "ok": bool(submit_ok and left_exam),
+            "stage": "submit",
+            "submitted": bool(submit_ok and left_exam),
+            "applied": apply_res.get("applied") or [],
+            "clicked_label": clicked_label,
+            "confirm_clicks": confirm_clicks,
+            "url_before": url_before,
+            "url_after": last_state.get("url"),
+            "quiz_after": bool((last_state.get("quiz") or {}).get("detected")),
+            "left_exam": left_exam,
+            "click_method": "cdp-mouse" if real_clicked else "dom",
+        }
+        if not result["ok"]:
+            if not confirm_clicks:
+                result["error"] = "已点击【交卷】但既未出现确认框、页面也未变化，可能按钮未生效，请核对页面后重试。"
+            else:
+                result["error"] = "已点击交卷并确认，但页面仍停留在作答态，请核对是否还有未答题或弹窗阻止了交卷。"
+        return result
+
     def submit_quiz_answer(
         self,
         selected_options: Optional[List[str]] = None,
@@ -1209,9 +2363,20 @@ class WebCDPBackend:
             if (!el) return false;
             const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
             const s = win.getComputedStyle(el);
-            if (s.display === 'none' || s.visibility === 'hidden') return false;
+            if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
             const r = el.getBoundingClientRect();
             return r.width > 2 && r.height > 2;
+          }};
+          const isInExcludedZone = (el) => {{
+            let p = el;
+            while (p && p !== (el.ownerDocument && el.ownerDocument.body)) {{
+              const tag = (p.tagName || '').toLowerCase();
+              if (tag === 'aside' || tag === 'nav') return true;
+              const cls = (typeof p.className === 'string' ? p.className : ((p.getAttribute && p.getAttribute('class')) || '')).toLowerCase();
+              if (/comment|discuss|guide|transcript|caption|subtitle|outline|catalog|sidebar|menu|chapter-list|unit-list|tree/.test(cls)) return true;
+              p = p.parentElement;
+            }}
+            return false;
           }};
 
           const trueGroup = ['对', '正确', '√', '✓', 'true', 't', 'yes', '是'];
@@ -1227,8 +2392,8 @@ class WebCDPBackend:
           }};
 
           const rawOptionNodes = docs.flatMap(d => Array.from(d.querySelectorAll(
-            'label, li, .option, [class*="option"], [class*="Option"], [class*="choice"], [class*="Choice"]'
-          ))).filter(isVisible);
+            'label, li, .option, .el-radio, .el-checkbox, [role="radio"], [role="checkbox"], [class*="option"], [class*="Option"], [class*="choice"], [class*="Choice"]'
+          ))).filter(el => isVisible(el) && !isInExcludedZone(el));
           // 保留最内层具体选项节点，避免匹配到包裹所有选项的外层列表容器
           const optionNodes = rawOptionNodes.filter(el => !rawOptionNodes.some(other => other !== el && el.contains(other)));
           for (const want of targets) {{
@@ -1241,7 +2406,7 @@ class WebCDPBackend:
               if (!txt) continue;
               const hit = letterOnly
                 ? new RegExp('^' + letterOnly + '([\\.、:\\s）\\)]|$)').test(txt)
-                : (txt.includes(w) || sameJudgeMeaning(w, txt));
+                : (txt === w || sameJudgeMeaning(w, txt) || (w.length >= 2 && txt.includes(w)));
               if (hit) {{
                 const inp = node.querySelector('input[type="radio"], input[type="checkbox"]');
                 if (inp) {{
@@ -1256,7 +2421,7 @@ class WebCDPBackend:
             }}
             if (!matched && letterOnly) {{
               const idx = letterOnly.charCodeAt(0) - 65;
-              const inputs = docs.flatMap(d => Array.from(d.querySelectorAll('input[type="radio"], input[type="checkbox"]'))).filter(isVisible);
+              const inputs = docs.flatMap(d => Array.from(d.querySelectorAll('input[type="radio"], input[type="checkbox"]'))).filter(el => isVisible(el) && !isInExcludedZone(el) && !el.disabled);
               if (inputs[idx]) {{
                 if (!inputs[idx].checked) inputs[idx].click();
                 clickedOptions.push(w);
@@ -1302,23 +2467,53 @@ class WebCDPBackend:
           // 等待 180ms 让 Vue/React 响应式解除提交按钮的 disabled 状态
           await new Promise(r => setTimeout(r, 180));
 
-          const submitKeywords = ['提交答案', '核对答案', '提交', '确定', '确认', '交卷', '继续播放', '下一题', 'Submit', 'Check', 'OK'];
+          const submitKeywords = ['提交答案', '核对答案', '提交', '交卷', '确认提交', '确定', '确认', '继续播放', 'Submit', 'Check', 'OK', '下一题'];
           const btns = docs.flatMap(d => Array.from(d.querySelectorAll('button, input[type="submit"], a, [role="button"]'))).filter(el => {{
-            if (!isVisible(el)) return false;
+            if (!isVisible(el) || isInExcludedZone(el)) return false;
             if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
             const cls = typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '');
             return !/disabled|is-disabled/i.test(cls);
           }});
           let submitted = false;
           let submitLabel = '';
-          for (const btn of btns) {{
+          let submitRect = null;
+          let chosenBtn = null;
+          for (const kw of submitKeywords) {{
+            chosenBtn = btns.find(btn => {{
+              const t = ((btn.innerText || btn.value || '') + ' ' + (btn.title || '')).trim();
+              return t.length <= 24 && t.includes(kw);
+            }}) || null;
+            if (chosenBtn) break;
+          }}
+          if (chosenBtn) {{
+            const btn = chosenBtn;
             const t = ((btn.innerText || btn.value || '') + ' ' + (btn.title || '')).trim();
-            if (submitKeywords.some(k => t.includes(k))) {{
-              btn.click();
-              submitted = true;
-              submitLabel = t.slice(0, 30);
-              break;
-            }}
+            submitted = true;
+            submitLabel = t.slice(0, 30);
+            try {{ btn.scrollIntoView({{ block: 'center', inline: 'center' }}); }} catch (e) {{}}
+            await new Promise(r => setTimeout(r, 380));
+            try {{
+              const r = btn.getBoundingClientRect();
+              let absLeft = r.left, absTop = r.top;
+              let win = btn.ownerDocument && btn.ownerDocument.defaultView;
+              let depth = 0;
+              while (win && win.frameElement && depth < 8) {{
+                const fr = win.frameElement.getBoundingClientRect();
+                absLeft += fr.left;
+                absTop += fr.top;
+                win = win.frameElement.ownerDocument && win.frameElement.ownerDocument.defaultView;
+                depth++;
+              }}
+              if (r.width > 2 && r.height > 2 && absLeft + r.width / 2 > 0 && absTop + r.height / 2 > 0) {{
+                submitRect = {{
+                  x: Math.round(absLeft + r.width / 2),
+                  y: Math.round(absTop + r.height / 2),
+                  width: Math.round(r.width),
+                  height: Math.round(r.height),
+                }};
+              }}
+            }} catch (e) {{}}
+            if (!submitRect) btn.click();
           }}
 
           return {{
@@ -1327,10 +2522,45 @@ class WebCDPBackend:
             filled_count: filledCount,
             submitted: submitted,
             submit_label: submitLabel,
+            submit_rect: submitRect,
+            click_method: submitRect ? 'cdp-mouse-pending' : 'dom',
           }};
         }})();
         """
-        return self.evaluate(js, await_promise=True) or {"ok": False, "clicked_options": [], "submitted": False}
+        res = self.evaluate(js, await_promise=True) or {"ok": False, "clicked_options": [], "submitted": False}
+        if isinstance(res, dict) and res.get("submit_rect"):
+            rc = res.get("submit_rect") or {}
+            ok_click = False
+            try:
+                # 选完选项后像人一样停顿片刻再点提交
+                time.sleep(random.uniform(0.7, 1.6))
+                w = float(rc.get("width") or 0)
+                h = float(rc.get("height") or 0)
+                tx = float(rc.get("x") or 0) + random.uniform(-0.18, 0.18) * w
+                ty = float(rc.get("y") or 0) + random.uniform(-0.18, 0.18) * h
+                ok_click = self.dispatch_mouse_click(tx, ty)
+            except Exception:
+                ok_click = False
+            res["click_method"] = "cdp-mouse" if ok_click else "none"
+            if not ok_click:
+                # 坐标点击失败时穿透同源 iframe 退回 DOM click，保证仍能提交
+                try:
+                    want_json = json.dumps(str(res.get("submit_label") or ""))
+                    fb = (
+                        "(function(){var want=" + want_json + ";var docs=[document];"
+                        "for(var di=0;di<docs.length&&di<16;di++){try{var fs=docs[di].querySelectorAll('iframe');"
+                        "for(var fi=0;fi<fs.length;fi++){try{if(fs[fi].contentDocument&&docs.indexOf(fs[fi].contentDocument)<0)"
+                        "docs.push(fs[fi].contentDocument);}catch(e){}}}catch(e){}}"
+                        "for(var dj=0;dj<docs.length;dj++){var bs=Array.from(docs[dj].querySelectorAll("
+                        "'button, input[type=\"submit\"], a, [role=\"button\"]'));"
+                        "for(var i=0;i<bs.length;i++){var b=bs[i];var t=((b.innerText||b.value||'')+' '+(b.title||'')).trim();"
+                        "if(want&&t.indexOf(want.slice(0,10))>=0){b.click();return true;}}}return false;})()"
+                    )
+                    if self.evaluate(fb):
+                        res["click_method"] = "dom-fallback"
+                except Exception:
+                    pass
+        return res
 
     def probe_feedback_and_correct_answers(self) -> Dict[str, Any]:
         """

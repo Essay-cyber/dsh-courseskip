@@ -150,6 +150,16 @@ def build_handler(engine: CourseSkipEngine, overlay_mgr: OverlayManager, token: 
                     self._send_json(200, res)
                     return
 
+                if self.path == "/api/answer_paper":
+                    res = engine.answer_paper(body)
+                    self._send_json(200, res)
+                    return
+
+                if self.path == "/api/enter_quiz":
+                    res = engine.enter_quiz(body)
+                    self._send_json(200, res)
+                    return
+
                 if self.path == "/api/pick_next_point":
                     res = engine.pick_next_button_point(delay_sec=float(body.get("delay_sec") or 3.0))
                     self._send_json(200, res)

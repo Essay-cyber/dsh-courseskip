@@ -6,7 +6,7 @@
  *   node install.mjs install     # 安装并链接到 ~/.dsh/profiles/desktop
  *   node install.mjs uninstall   # 从 ~/.dsh/profiles/desktop 卸载
  */
-import { copyFileSync, existsSync, lstatSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -60,6 +60,7 @@ function install() {
   writeFileSync(PROFILE_PKG, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
 
   removeLinkIfExists(NODE_MODULES_LINK);
+  mkdirSync(dirname(NODE_MODULES_LINK), { recursive: true });
   symlinkSync(PLUGIN_DIR, NODE_MODULES_LINK, process.platform === 'win32' ? 'junction' : 'dir');
 
   console.log(`[dsh-courseskip] 安装成功！`);

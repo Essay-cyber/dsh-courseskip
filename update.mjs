@@ -78,7 +78,7 @@ function main() {
     const afterCommit = runGit(['rev-parse', '--short', 'HEAD']).trim();
     console.log(`\n🎉 更新成功：v${beforeVersion} (${beforeCommit}) → v${afterVersion} (${afterCommit})`);
 
-    const notes = readChangelogForVersion(afterVersion);
+    const notes = readChangelogForVersion(afterVersion, beforeVersion);
     if (notes) {
       console.log('\n---------------- 本次更新内容 ----------------');
       console.log(notes);

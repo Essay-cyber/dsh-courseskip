@@ -61,8 +61,10 @@ class ProfileStore:
     def _save(self) -> None:
         try:
             os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
-            with open(self.path, "w", encoding="utf-8") as f:
+            tmp_path = f"{self.path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self._data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, self.path)
         except Exception:
             pass
 
@@ -116,9 +118,11 @@ class QuizCacheStore:
 
     def _save(self) -> None:
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            with open(self.path, "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            tmp_path = f"{self.path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self._data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, self.path)
         except Exception:
             pass
 
@@ -166,34 +170,38 @@ class ReportWriter:
     def __init__(self, state_dir: str) -> None:
         self.report_dir = os.path.join(state_dir, "reports")
         os.makedirs(self.report_dir, exist_ok=True)
+        self._lock = threading.RLock()
         self.reset()
 
     def reset(self, mode: str = "", target_label: str = "") -> None:
-        self.started_at = time.strftime("%Y-%m-%d %H:%M:%S")
-        self.mode = mode
-        self.target_label = target_label
-        self.videos: List[Dict[str, Any]] = []
-        self.quizzes: List[Dict[str, Any]] = []
-        self.skipped_speech: List[Dict[str, Any]] = []
+        with self._lock:
+            self.started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+            self.mode = mode
+            self.target_label = target_label
+            self.videos: List[Dict[str, Any]] = []
+            self.quizzes: List[Dict[str, Any]] = []
+            self.skipped_speech: List[Dict[str, Any]] = []
 
     def record_skipped_speech(self, title: str, url: str = "", reason: str = "") -> None:
-        self.skipped_speech.append(
-            {
-                "time": time.strftime("%H:%M:%S"),
-                "title": title or "未命名语音/口语任务",
-                "url": url or "",
-                "reason": reason or "需要语音输入/录音",
-            }
-        )
+        with self._lock:
+            self.skipped_speech.append(
+                {
+                    "time": time.strftime("%H:%M:%S"),
+                    "title": title or "未命名语音/口语任务",
+                    "url": url or "",
+                    "reason": reason or "需要语音输入/录音",
+                }
+            )
 
     def record_video(self, title: str, duration_sec: Optional[float]) -> None:
-        self.videos.append(
-            {
-                "time": time.strftime("%H:%M:%S"),
-                "title": title or "未命名视频",
-                "duration_sec": round(float(duration_sec), 1) if duration_sec else 0.0,
-            }
-        )
+        with self._lock:
+            self.videos.append(
+                {
+                    "time": time.strftime("%H:%M:%S"),
+                    "title": title or "未命名视频",
+                    "duration_sec": round(float(duration_sec), 1) if duration_sec else 0.0,
+                }
+            )
 
     def record_quiz(
         self,
@@ -205,21 +213,29 @@ class ReportWriter:
         self_check_notes: str,
         screenshot_path: Optional[str] = None,
     ) -> None:
-        self.quizzes.append(
-            {
-                "time": time.strftime("%H:%M:%S"),
-                "summary": (summary or "习题").replace("\n", " ")[:180],
-                "draft": draft,
-                "final_options": list(final_options or []),
-                "final_text": final_text or "",
-                "corrected": bool(corrected),
-                "self_check_notes": self_check_notes or "",
-                "screenshot_path": screenshot_path or "",
-            }
-        )
+        with self._lock:
+            self.quizzes.append(
+                {
+                    "time": time.strftime("%H:%M:%S"),
+                    "summary": (summary or "习题").replace("\n", " ")[:180],
+                    "draft": draft,
+                    "final_options": list(final_options or []),
+                    "final_text": final_text or "",
+                    "corrected": bool(corrected),
+                    "self_check_notes": self_check_notes or "",
+                    "screenshot_path": screenshot_path or "",
+                }
+            )
 
     def write_markdown(self, status_label: str = "已完成") -> Optional[str]:
-        if not self.videos and not self.quizzes and not self.skipped_speech:
+        with self._lock:
+            videos = list(self.videos)
+            quizzes = list(self.quizzes)
+            skipped_speech = list(self.skipped_speech)
+            started_at = self.started_at
+            mode = self.mode
+            target_label = self.target_label
+        if not videos and not quizzes and not skipped_speech:
             return None
         base_name = f"report-{time.strftime('%Y%m%d-%H%M%S')}"
         out_path = os.path.join(self.report_dir, f"{base_name}.md")
@@ -228,42 +244,45 @@ class ReportWriter:
             out_path = os.path.join(self.report_dir, f"{base_name}-{seq}.md")
             seq += 1
 
-        total_sec = sum(float(v.get("duration_sec") or 0) for v in self.videos)
-        corrected_cnt = sum(1 for q in self.quizzes if q.get("corrected"))
+        total_sec = sum(float(v.get("duration_sec") or 0) for v in videos)
+        corrected_cnt = sum(1 for q in quizzes if q.get("corrected"))
 
         lines = [
             f"# dsh-courseskip 刷课与习题复盘报告",
             "",
-            f"- **开始时间**：{self.started_at}",
+            f"- **开始时间**：{started_at}",
             f"- **结束时间**：{time.strftime('%Y-%m-%d %H:%M:%S')}",
             f"- **结束状态**：{status_label}",
-            f"- **运行模式**：{self.mode or '-'} | **目标**：{self.target_label or '-'}",
-            f"- **总计观看视频**：{len(self.videos)} 节（约 {total_sec / 60:.1f} 分钟）",
-            f"- **总计自动答题**：{len(self.quizzes)} 题（检查/试做纠错 {corrected_cnt} 次）",
-            f"- **跳过语音/口语任务**：{len(self.skipped_speech)} 节",
+            f"- **运行模式**：{mode or '-'} | **目标**：{target_label or '-'}",
+            f"- **总计观看视频**：{len(videos)} 节（约 {total_sec / 60:.1f} 分钟）",
+            f"- **总计自动答题**：{len(quizzes)} 题（检查/试做纠错 {corrected_cnt} 次）",
+            f"- **跳过语音/口语任务**：{len(skipped_speech)} 节",
             "",
             "## 已观看视频清单",
             "",
         ]
-        if self.videos:
+        if videos:
             lines.append("| 序号 | 完成时间 | 视频标题 | 记录时长(秒) |")
             lines.append("| :--- | :--- | :--- | :--- |")
-            for idx, v in enumerate(self.videos, 1):
+            for idx, v in enumerate(videos, 1):
                 safe_title = str(v["title"]).replace("|", "\\|")
                 lines.append(f"| {idx} | {v['time']} | {safe_title} | {v['duration_sec']} |")
         else:
             lines.append("（本次任务暂无已完成视频记录）")
 
         lines.extend(["", "## 自动答题与检查模式复盘", ""])
-        if self.quizzes:
-            for idx, q in enumerate(self.quizzes, 1):
+        if quizzes:
+            for idx, q in enumerate(quizzes, 1):
                 tag = "【检查模式已纠错】" if q["corrected"] else "【复核通过/直接提交】"
                 lines.append(f"### 第 {idx} 题 {tag}（{q['time']}）")
                 lines.append(f"- **题目摘要**：{q['summary']}")
                 if q["draft"]:
-                    lines.append(
-                        f"- **初答记录**：选项 `{q['draft'].get('selected_options') or []}` / 文本 `{q['draft'].get('text_answer') or ''}`"
-                    )
+                    if q["draft"].get("answers"):
+                        lines.append(f"- **初答记录（整卷）**：`{json.dumps(q['draft'].get('answers'), ensure_ascii=False)}`")
+                    else:
+                        lines.append(
+                            f"- **初答记录**：选项 `{q['draft'].get('selected_options') or []}` / 文本 `{q['draft'].get('text_answer') or ''}`"
+                        )
                 lines.append(f"- **最终提交**：选项 `{q['final_options']}` / 文本 `{q['final_text']}`")
                 if q["self_check_notes"]:
                     lines.append(f"- **检查复核结论**：{q['self_check_notes']}")
@@ -273,11 +292,11 @@ class ReportWriter:
         else:
             lines.append("（本次任务未遇到需要作答的习题）")
 
-        if self.skipped_speech:
+        if skipped_speech:
             lines.extend(["", "## 跳过的语音/口语任务（可后续手动补做）", ""])
             lines.append("| 序号 | 时间 | 任务标题 | 跳过原因 | 页面链接 |")
             lines.append("| :--- | :--- | :--- | :--- | :--- |")
-            for idx, sp in enumerate(self.skipped_speech, 1):
+            for idx, sp in enumerate(skipped_speech, 1):
                 stitle = str(sp["title"]).replace("|", "\\|")
                 sreason = str(sp["reason"]).replace("|", "\\|")
                 surl = str(sp["url"]).replace("|", "\\|")
@@ -349,7 +368,7 @@ def check_latest_github_version_async(
 
     def _worker() -> None:
         try:
-            url = f"https://api.github.com/repos/{repo}/tags?per_page=5"
+            url = f"https://api.github.com/repos/{repo}/tags?per_page=30"
             req = urllib.request.Request(url, headers={"User-Agent": "dsh-courseskip-updater"})
             with urllib.request.urlopen(req, timeout=2.5) as resp:
                 tags = json.loads(resp.read().decode("utf-8", errors="replace"))

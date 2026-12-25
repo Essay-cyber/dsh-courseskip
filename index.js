@@ -233,7 +233,7 @@ function buildTools(ctx, bridge) {
     {
       name: 'courseskip_wait_event',
       description:
-        '阻塞等待刷课事件（quiz_detected / need_duration / exception / completed / tick），遇题自动附带截图。为节省 Token，等待播视频时建议传 timeout_sec=300（最大 600）。',
+        '阻塞等待刷课事件（paper_detected / quiz_detected / need_duration / exception / completed / tick），遇题自动附带截图。paper_detected=同页整卷多题，须用 courseskip_answer_paper 整卷作答；quiz_detected=单题，用 courseskip_answer_quiz。为节省 Token，等待播视频时建议传 timeout_sec=300（最大 600）。',
       parameters: params({
         timeout_sec: num('单次阻塞等待秒数，默认 120，最大 600（推荐 300）'),
       }),
@@ -245,12 +245,40 @@ function buildTools(ctx, bridge) {
             return textBlocks([summarizeTick(v.status)]);
           }
           const lines = [`事件：${v.event}`, ...summarizeStatus(v.status)];
-          if (v.event === 'quiz_detected') {
+          if (v.event === 'paper_detected') {
+            const paper = v.paper_context || v.status?.pending_quiz?.paper_context || null;
+            const checkOn = v.status?.check_mode !== false;
             lines.push(
-              v.status?.check_mode
-                ? '【检测到习题｜检查模式】请看图先调 courseskip_answer_quiz(stage="draft")，复核后再以 stage="verified" 提交；无法作答设 unanswerable=true。'
-                : '【检测到习题】请看图调 courseskip_answer_quiz 提交答案；无法作答设 unanswerable=true。',
+              checkOn
+                ? '【检测到整卷｜检查模式】同一页包含多道题，不要再调用 courseskip_answer_quiz 逐题点击！请通读下面整卷 JSON，一次性调 courseskip_answer_paper(answers=[...], stage="draft") 暂存初答；逐题复核（否定词、计算、多选漏选、题号对应）后再调 courseskip_answer_paper(answers=[...], stage="verified", self_check_notes=..., corrected=...)；插件会自动逐题填写、回读校验、点【交卷】并确认交卷。'
+                : '【检测到整卷】同一页包含多道题，请一次性调 courseskip_answer_paper(answers=[...]) 提交全部题目，插件会自动逐题填写、回读校验、点【交卷】并确认交卷。',
             );
+            if (paper) {
+              lines.push('整卷结构化题目（index 为题号，必须每题都答；选择题用 options.label 作 selected_options；多空填空题 text_answer 用 || 分隔；type: single单选/multiple多选/judge判断/fill填空/text文本）：');
+              lines.push(JSON.stringify(paper));
+            } else {
+              lines.push('未取到整卷结构化上下文，请调用 courseskip_capture_frame 后排查。');
+            }
+          } else if (v.event === 'quiz_detected') {
+            const entry = v.quiz_entry || v.status?.pending_quiz?.quiz_entry || null;
+            if (entry && entry.detected) {
+              const btnLabel = entry.button_text || '开始答题';
+              if (entry.is_confirm_gate) {
+                lines.push(
+                  `【考试开始确认页｜请自行点击确认】当前是考试系统的计时提醒/确认框「${entry.title || '当前页面'}」，按钮为【${btnLabel}】。不要停下问用户：请直接调用 courseskip_enter_quiz(button_text=${JSON.stringify(btnLabel)}) 点击开始；进入试卷后按检查模式 draft→verified 作答复核。`,
+                );
+              } else {
+                lines.push(
+                  `【答题入口页｜请自行点击进入】检测到${entry.is_timed_exam ? '限时考试/测验' : '测验/作业'}入口「${entry.title || '当前页面'}」，按钮为【${btnLabel}】。不要停下通知用户人工处理：请直接调用 courseskip_enter_quiz(button_text=${JSON.stringify(btnLabel)}) 自行点击；若平台新开考试标签或再弹出【开始】确认框，该工具会自动跟随并点击，无需用户确认。进入后插件会自动推送题目，再继续按检查模式 draft→verified 作答复核。`,
+                );
+              }
+            } else {
+              lines.push(
+                v.status?.check_mode
+                  ? '【检测到习题｜检查模式】请看图先调 courseskip_answer_quiz(stage="draft")，复核后再以 stage="verified" 提交；无法作答设 unanswerable=true。'
+                  : '【检测到习题】请看图调 courseskip_answer_quiz 提交答案；无法作答设 unanswerable=true。',
+              );
+            }
             if (v.quiz_context) {
               const limit = v.image ? 600 : 1400;
               lines.push(`题目文本与选项：${JSON.stringify(v.quiz_context).slice(0, limit)}`);
@@ -396,11 +424,128 @@ function buildTools(ctx, bridge) {
             ? '复核通过并提交答案'
             : '提交题目解答',
       }),
+      timeoutMs: 120000,
+      execute: async (args, exec) => {
+        try {
+          const res = await bridge.request('/api/answer_quiz', args || {}, { signal: exec?.signal, timeoutMs: 110000 });
+          return await attachScreenshotIfPresent(res, 'courseskip-quiz-check.png');
+        } catch (e) {
+          return { ok: false, error: String(e?.message || e) };
+        }
+      },
+    },
+
+    {
+      name: 'courseskip_answer_paper',
+      description:
+        '整卷（同页多题）一次性作答，替代逐题 courseskip_answer_quiz。仅用于 paper_detected 事件：answers 必须覆盖全部题目，每项 {index:题号(从1起), selected_options:["A"]或["A","C"], text_answer:"填空答案"}。检查模式先 stage="draft" 暂存整卷初答，复核后再 stage="verified" 一次性正式填写并自动交卷（含确认弹窗）。',
+      parameters: params({
+        stage: str('"draft"（整卷初答暂存）或 "verified"（复核后正式填写并交卷）'),
+        answers: arr('整卷答案数组，每题一项：{index:题号, selected_options:["A",...], text_answer:"多空用 || 分隔"}', {
+          type: 'object',
+          properties: {
+            index: { type: 'number' },
+            selected_options: { type: 'array', items: { type: 'string' } },
+            text_answer: { type: 'string' },
+            reasoning: { type: 'string' },
+          },
+          required: ['index'],
+          additionalProperties: true,
+        }),
+        reasoning: str('整卷复核思路'),
+        self_check_notes: str('复核结论'),
+        corrected: bool('是否修正了初答'),
+        unanswerable: bool('整卷无法自动作答时设为 true（会弹窗呼叫用户）'),
+        unanswerable_reason: str('无法作答原因'),
+      }),
+      output: {
+        schema: OBJECT_SCHEMA,
+        render: (_args, v) => {
+          if (!v.ok) {
+            const lines = [`整卷答题未完成：${v.error || '未知错误'}`];
+            if (v.stage === 'apply' && Array.isArray(v.applied) && v.applied.length) {
+              lines.push(`回读校验结果：${JSON.stringify(v.applied)}`);
+              lines.push('尚未点交卷；请按错误提示修正后重新调用 courseskip_answer_paper(stage="verified", answers=[...])。');
+            } else if (v.needs_answers) {
+              lines.push('请补齐全部题目的答案后重新调用 courseskip_answer_paper。');
+            }
+            lines.push(...summarizeStatus(v.status));
+            return textBlocks(lines);
+          }
+          if (v.needs_check) {
+            return textBlocks([
+              `【检查模式·整卷待复核】共 ${v.question_count} 题，已暂存初答：`,
+              JSON.stringify(v.draft_answer?.answers || v.draft_answer || []),
+              '请逐题独立复算/核对否定词、选项与题号对应、多选是否漏选，确认或修正后调用 courseskip_answer_paper(stage="verified", answers=[...], corrected=..., self_check_notes=..., reasoning=...)。',
+            ]);
+          }
+          if (v.unanswerable) {
+            return textBlocks([`【已呼叫用户】整卷无法作答：${v.reason || '未知'}，已弹窗提醒并暂停。`]);
+          }
+          const lines = [
+            `整卷已自动填写并交卷：共 ${v.question_count ?? 0} 题${v.corrected ? '（复核有修正）' : ''}。`,
+          ];
+          if (Array.isArray(v.applied) && v.applied.length) {
+            lines.push(`回读校验：${v.applied.map((a) => `第${a.index}题=${a.selected_options?.length ? a.selected_options.join('') : (a.text_values || []).join('||')}`).join('；')}`);
+          }
+          if (Array.isArray(v.confirm_clicks) && v.confirm_clicks.length) {
+            lines.push(`已确认交卷弹窗：${v.confirm_clicks.map((x) => `【${x}】`).join('、')}`);
+          }
+          if (v.url_after) lines.push(`交卷后页面：${v.url_after}`);
+          lines.push(...summarizeStatus(v.status));
+          return textBlocks(lines);
+        },
+      },
+      presentCall: (a) => ({
+        card: 'generic',
+        title: a.unanswerable ? '整卷无法作答：呼叫用户' : a.stage === 'verified' ? '整卷复核通过并交卷' : '暂存整卷初答',
+      }),
+      timeoutMs: 150000,
+      execute: async (args, exec) => {
+        try {
+          const res = await bridge.request('/api/answer_paper', args || {}, { signal: exec?.signal, timeoutMs: 140000 });
+          return await attachScreenshotIfPresent(res, 'courseskip-paper-check.png');
+        } catch (e) {
+          return { ok: false, error: String(e?.message || e) };
+        }
+      },
+    },
+
+    {
+      name: 'courseskip_enter_quiz',
+      description:
+        '点击网页端答题/考试入口页上的【开始答题 / 继续答题 / 进入测验】按钮并自行进入作答（支持雨课堂等同源 iframe 内的 div/span 按钮）。收到答题入口页事件时直接调用，不要再停下等用户确认。',
+      parameters: params({
+        button_text: str('入口按钮文案（可选，默认使用待处理入口页识别到的【开始答题】）'),
+      }),
+      output: {
+        schema: OBJECT_SCHEMA,
+        render: (_args, v) => {
+          if (!v.ok) return renderWithOptionalImage([`进入答题失败：${v.error}`], v);
+          const lines = [`已点击答题入口按钮【${v.label || '开始答题'}】。`];
+          if (v.new_tab) {
+            lines.push(`已自动切换到新打开的考试标签页：${v.new_tab.title || v.new_tab.url || v.new_tab.id}`);
+          }
+          if (Array.isArray(v.gate_clicked) && v.gate_clicked.length) {
+            lines.push(`已自动点击确认弹窗按钮：${v.gate_clicked.map((x) => `【${x}】`).join('、')}`);
+          }
+          if (v.quiz_detected) {
+            lines.push('入口点击成功，页面已出现题目区；等待刷课循环推送题目截图/文本后按检查模式 draft→verified 作答复核。');
+          } else if (v.still_entry) {
+            lines.push('点击后页面仍显示入口/确认按钮：可能还有下一层确认或加载较慢，请调用 courseskip_capture_frame 查看画面并按提示继续。');
+          } else {
+            lines.push('入口点击成功，页面正在跳转；等待刷课循环推送题目。');
+          }
+          lines.push(...summarizeStatus(v.status));
+          return renderWithOptionalImage(lines, v);
+        },
+      },
+      presentCall: (a) => ({ card: 'generic', title: `点击进入答题${a.button_text ? `：${a.button_text}` : ''}` }),
       timeoutMs: 30000,
       execute: async (args, exec) => {
         try {
-          const res = await bridge.request('/api/answer_quiz', args || {}, { signal: exec?.signal, timeoutMs: 25000 });
-          return await attachScreenshotIfPresent(res, 'courseskip-quiz-check.png');
+          const res = await bridge.request('/api/enter_quiz', args || {}, { signal: exec?.signal, timeoutMs: 25000 });
+          return await attachScreenshotIfPresent(res, 'courseskip-quiz-entry.png');
         } catch (e) {
           return { ok: false, error: String(e?.message || e) };
         }

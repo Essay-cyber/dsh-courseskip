@@ -69,7 +69,10 @@ class FakeWebBackend:
 class TestCourseSkipEngine(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.engine = CourseSkipEngine(state_dir=self.tmp.name, default_config={"checkMode": True, "postVideoDelaySec": 0.3})
+        self.engine = CourseSkipEngine(
+            state_dir=self.tmp.name,
+            default_config={"checkMode": True, "postVideoDelaySec": 0.3, "humanize": False},
+        )
         self.fake_web = FakeWebBackend()
         self.engine.web_backend = self.fake_web
 
@@ -397,6 +400,481 @@ class TestCourseSkipEngine(unittest.TestCase):
         self.assertIn("课程B", sw["status"]["current_video_title"])
         op = self.engine.control("open_reports_dir")
         self.assertTrue(op["ok"])
+
+    def test_timed_exam_entry_page_pushes_enter_prompt_instead_of_hanging_as_video(self):
+        class FakeExamEntryBackend:
+            def connect(self, tab_id="", title_keyword=""):
+                return {"id": "e1", "title": "自主学习效果测试1", "url": "https://www.yuketang.cn/ai-workspace/lms-graph/1/quiz/2"}
+
+            def disconnect(self):
+                pass
+
+            def set_keepalive_active(self, active):
+                pass
+
+            def set_force_mute(self, enabled):
+                pass
+
+            def probe_state(self, auto_mute=False, playback_rate=1.0):
+                return {
+                    "title": "自主学习效果测试1",
+                    "url": "https://www.yuketang.cn/ai-workspace/lms-graph/1/quiz/2",
+                    "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                    "quiz": {"detected": False},
+                    "quiz_entry": {"detected": True, "is_timed_exam": True, "button_text": "开始答题"},
+                    "speech_task": {"detected": False},
+                }
+
+        self.engine.web_backend = FakeExamEntryBackend()
+        res = self.engine.start({"mode": "web", "enable_alerts": False})
+        self.assertTrue(res["ok"])
+        ev = self.engine.wait_event(timeout_sec=5.0)
+        self.assertEqual(ev["event"], "quiz_detected")
+        self.assertEqual(self.engine.state, "WAITING_QUIZ")
+        self.assertTrue(ev.get("quiz_entry", {}).get("detected"))
+        self.assertTrue(ev.get("quiz_entry", {}).get("is_timed_exam"))
+        self.assertIn("courseskip_enter_quiz", ev.get("status", {}).get("pending_quiz", {}).get("summary", ""))
+
+    def test_enter_quiz_clicks_entry_and_resumes_check_flow(self):
+        class FakeEnterBackend:
+            def __init__(self):
+                self.page = "entry"
+                self.clicked_labels = []
+
+            def connect(self, tab_id="", title_keyword=""):
+                return {"id": "e1", "title": "自主学习效果测试1", "url": "https://www.yuketang.cn/ai-workspace/lms-graph/1/quiz/2"}
+
+            def disconnect(self):
+                pass
+
+            def set_keepalive_active(self, active):
+                pass
+
+            def set_force_mute(self, enabled):
+                pass
+
+            def probe_state(self, auto_mute=False, playback_rate=1.0):
+                if self.page == "entry":
+                    return {
+                        "title": "自主学习效果测试1",
+                        "url": "https://www.yuketang.cn/ai-workspace/lms-graph/1/quiz/2",
+                        "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                        "quiz": {"detected": False},
+                        "quiz_entry": {"detected": True, "is_timed_exam": True, "button_text": "开始答题"},
+                        "speech_task": {"detected": False},
+                    }
+                return {
+                    "title": "自主学习效果测试1",
+                    "url": "https://www.yuketang.cn/v2/web/iframe-quiz/1/2",
+                    "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                    "quiz": {"detected": True, "text_preview": "1. 以下关于数据存储的说法正确的是？ A. ...", "options": ["A. 顺序存储", "B. 链式存储"], "has_visual_media": False},
+                    "quiz_entry": {"detected": False, "is_timed_exam": False, "button_text": ""},
+                    "speech_task": {"detected": False},
+                }
+
+            def click_quiz_entry(self, button_text="", dry_run=False):
+                self.clicked_labels.append(button_text)
+                self.page = "quiz"
+                return {"found": True, "clicked": True, "label": "开始答题", "rect": {"x": 400, "y": 500}}
+
+            def submit_quiz_answer(self, selected_options=None, text_answer=""):
+                return {"ok": True, "submitted": True, "clicked_options": list(selected_options or [])}
+
+        fake = FakeEnterBackend()
+        self.engine.web_backend = fake
+        res = self.engine.start({"mode": "web", "check_mode": True, "enable_alerts": False, "text_first_quiz": False})
+        self.assertTrue(res["ok"])
+        entry_ev = self.engine.wait_event(timeout_sec=5.0)
+        self.assertEqual(entry_ev["event"], "quiz_detected")
+        self.assertTrue(entry_ev.get("quiz_entry", {}).get("detected"))
+
+        clicked = self.engine.enter_quiz({"button_text": "开始答题"})
+        self.assertTrue(clicked["ok"])
+        self.assertTrue(clicked["clicked"])
+        self.assertEqual(fake.clicked_labels, ["开始答题"])
+        self.assertEqual(clicked["status"]["state"], "RUNNING")
+        self.assertIsNone(clicked["status"]["pending_quiz"])
+
+        # 进入后刷课循环应推送真正的题目事件，可继续检查模式 draft -> verified
+        quiz_ev = self.engine.wait_event(timeout_sec=5.0)
+        self.assertEqual(quiz_ev["event"], "quiz_detected")
+        self.assertFalse(quiz_ev.get("quiz_entry"))
+        draft = self.engine.answer_quiz({"stage": "draft", "selected_options": ["A"], "reasoning": "初判"})
+        self.assertTrue(draft.get("needs_check"))
+        self.assertTrue(self.engine.answer_quiz({"stage": "verified", "selected_options": ["A"], "self_check_notes": "复核无误"}).get("ok"))
+        self.assertEqual(self.engine.state, "RUNNING")
+
+    def test_whole_paper_detection_draft_validation_verified_submit_and_report(self):
+        questions = [
+            {"index": 1, "type": "single", "stem": "内存空间的基本单位是？", "options": [{"label": "A", "text": "位", "checked": False}, {"label": "B", "text": "字节", "checked": False}], "blanks": 0},
+            {"index": 2, "type": "multiple", "stem": "以下属于C++基本类型的有？", "options": [{"label": "A", "text": "int", "checked": True}, {"label": "B", "text": "float", "checked": False}, {"label": "C", "text": "class", "checked": False}], "blanks": 0},
+            {"index": 3, "type": "fill", "stem": "int占____字节，double占____字节。", "options": [], "blanks": 2},
+        ]
+
+        class FakePaperBackend:
+            def __init__(self):
+                self.submit_calls = []
+                self.fail = False
+                self.shots = []
+
+            def connect(self, tab_id="", title_keyword=""):
+                return {"id": "p1", "title": "自主学习效果测试", "url": "https://exam.example/paper/1"}
+
+            def disconnect(self):
+                pass
+
+            def set_keepalive_active(self, active):
+                pass
+
+            def set_force_mute(self, enabled):
+                pass
+
+            def capture_screenshot(self, out_path):
+                self.shots.append(out_path)
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(b"\x89PNG\r\n\x1a\n")
+                return {"path": out_path, "width": 640, "height": 360}
+
+            def probe_state(self, auto_mute=False, playback_rate=1.0):
+                return {
+                    "title": "自主学习效果测试",
+                    "url": "https://exam.example/paper/1",
+                    "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                    "quiz": {
+                        "detected": True,
+                        "text_preview": "内存空间的基本单位是？",
+                        "options": ["A. 位", "B. 字节"],
+                        "option_count": 5,
+                        "has_visual_media": True,
+                        "paper": {
+                            "is_paper": True,
+                            "question_count": 3,
+                            "expected_count": 3,
+                            "incomplete": False,
+                            "questions": questions,
+                            "submit_label": "交卷",
+                            "fingerprint": "paper-fp-001",
+                        },
+                    },
+                    "quiz_entry": {"detected": False, "is_timed_exam": False, "button_text": ""},
+                    "speech_task": {"detected": False},
+                }
+
+            def submit_whole_paper(self, answers, submit=True):
+                self.submit_calls.append({"answers": answers, "submit": submit})
+                if self.fail:
+                    return {"ok": False, "stage": "apply", "error": "第2题回读校验失败", "applied": []}
+                return {
+                    "ok": True,
+                    "stage": "submit",
+                    "submitted": True,
+                    "applied": [{"index": a["index"], "selected_options": a["selected_options"]} for a in answers],
+                    "clicked_label": "交卷",
+                    "confirm_clicks": ["交卷"],
+                    "url_after": "https://exam.example/finished",
+                }
+
+        fake = FakePaperBackend()
+        self.engine.web_backend = fake
+        res = self.engine.start({"mode": "web", "check_mode": True, "enable_alerts": False, "text_first_quiz": False})
+        self.assertTrue(res["ok"])
+        ev = self.engine.wait_event(timeout_sec=5.0)
+        self.assertEqual(ev["event"], "paper_detected")
+        self.assertEqual(ev["paper_context"]["question_count"], 3)
+        self.assertEqual(len(ev["paper_context"]["questions"]), 3)
+        self.assertTrue(ev.get("screenshot_path"))
+        self.assertTrue(os.path.exists(ev["screenshot_path"]))
+        self.assertEqual(self.engine.state, "WAITING_QUIZ")
+        self.assertIn("courseskip_answer_paper", ev["status"]["pending_quiz"]["summary"])
+        self.assertEqual(fake.submit_calls, [])
+
+        # 缺题：必须补齐整卷，不能只交一部分
+        missing = self.engine.answer_paper({"stage": "draft", "answers": [{"index": 1, "selected_options": ["B"]}]})
+        self.assertFalse(missing["ok"])
+        self.assertTrue(missing.get("needs_answers"))
+        self.assertEqual(missing["missing_indices"], [2, 3])
+        self.assertEqual(fake.submit_calls, [])
+
+        draft_answers = [
+            {"index": 1, "selected_options": ["B"]},
+            {"index": 2, "selected_options": ["A", "B"]},
+            {"index": 3, "text_answer": "4||8"},
+        ]
+        # 单选多选校验 & 填空空数校验
+        bad_single = self.engine.answer_paper({"stage": "draft", "answers": [{"index": 1, "selected_options": ["A", "B"]}, draft_answers[1], draft_answers[2]]})
+        self.assertFalse(bad_single["ok"])
+        self.assertIn("只能选 1 项", bad_single["error"])
+        bad_fill = self.engine.answer_paper({"stage": "draft", "answers": [draft_answers[0], draft_answers[1], {"index": 3, "text_answer": "4||8||16"}]})
+        self.assertFalse(bad_fill["ok"])
+        self.assertIn("只有 2 个空", bad_fill["error"])
+        self.assertEqual(fake.submit_calls, [])
+
+        # 初答暂存：不写页面、不交卷
+        draft = self.engine.answer_paper({"stage": "draft", "answers": draft_answers, "reasoning": "初步判断"})
+        self.assertTrue(draft["ok"])
+        self.assertTrue(draft["needs_check"])
+        self.assertEqual(draft["question_count"], 3)
+        self.assertEqual(fake.submit_calls, [])
+        self.assertEqual(self.engine.quizzes_answered, 0)
+        self.assertIsNotNone(self.engine.pending_quiz.get("draft_answer"))
+
+        # 复核修正第2题后正式提交（后端校验失败时不得计分/清状态）
+        verified_answers = [
+            {"index": 1, "selected_options": ["B"]},
+            {"index": 2, "selected_options": ["A"]},
+            {"index": 3, "text_answer": "4||8"},
+        ]
+        fake.fail = True
+        failed = self.engine.answer_paper({"stage": "verified", "answers": verified_answers, "self_check_notes": "重新核对"})
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["stage"], "apply")
+        self.assertEqual(self.engine.state, "WAITING_QUIZ")
+        self.assertEqual(self.engine.quizzes_answered, 0)
+        self.assertIsNotNone(self.engine.pending_quiz)
+
+        fake.fail = False
+        ok = self.engine.answer_paper({"stage": "verified", "answers": verified_answers, "self_check_notes": "多选已修正为只选A", "corrected": False})
+        self.assertTrue(ok["ok"])
+        self.assertTrue(ok["submitted"])
+        self.assertTrue(ok["corrected"])
+        self.assertEqual(ok["corrected_indices"], [2])
+        self.assertEqual(ok["confirm_clicks"], ["交卷"])
+        self.assertEqual(len(fake.submit_calls), 2)
+        sent = fake.submit_calls[-1]["answers"]
+        self.assertEqual(sent[1]["selected_options"], ["A"])
+        self.assertEqual(sent[2]["text_answer"], "4||8")
+        self.assertEqual(self.engine.quizzes_answered, 3)
+        self.assertEqual(self.engine.quizzes_corrected, 1)
+        self.assertIsNone(self.engine.pending_quiz)
+        self.assertEqual(self.engine.state, "RUNNING")
+        report_path = self.engine.report_writer.write_markdown("整卷测试")
+        self.assertTrue(report_path and os.path.exists(report_path))
+        with open(report_path, "r", encoding="utf-8") as f:
+            report = f.read()
+        self.assertIn("初答记录（整卷）", report)
+        self.assertIn("第2题", report)
+        self.assertIn("整卷", report)
+
+    def test_security_check_forced_alert_auto_resume_and_next_video_recovery(self):
+        class FakeSecurityBackend:
+            def __init__(self):
+                self.has_sec = True
+                self.url = "https://www.yuketang.cn/ai-workspace/lms-graph/1/exercise/1"
+                self.title = "作业 6.1"
+
+            def connect(self, tab_id="", title_keyword=""):
+                return {"id": "s1", "title": self.title, "url": self.url}
+
+            def disconnect(self):
+                pass
+
+            def set_keepalive_active(self, active):
+                pass
+
+            def set_force_mute(self, enabled):
+                pass
+
+            def probe_state(self, auto_mute=False, playback_rate=1.0):
+                if self.has_sec:
+                    return {
+                        "title": self.title,
+                        "url": self.url,
+                        "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                        "security_check": {"detected": True, "reason": "请完成安全核验：按住起点依次经过 1、2、3"},
+                        "quiz": {"detected": False},
+                    }
+                return {
+                    "title": self.title,
+                    "url": self.url,
+                    "video": {"found": True, "duration": 100, "currentTime": 5, "remaining": 95, "paused": False, "ended": False, "src": "v.mp4"},
+                    "security_check": {"detected": False, "reason": ""},
+                    "quiz": {"detected": False},
+                }
+
+            def click_next_video(self, custom_selector="", skip_strategies=None):
+                self.url = "https://www.yuketang.cn/ai-workspace/lms-graph/1/exercise/2"
+                self.title = "作业 6.2"
+                return {"clicked": True, "via": "sidebar_flat_next", "text": "作业 6.2"}
+
+        fake = FakeSecurityBackend()
+        self.engine.web_backend = fake
+        # 即使开启免打扰模式 + enable_alerts=False，遇到安全核验仍必须强制触发安全核验提醒（含音频文件生成）
+        res = self.engine.start({"mode": "web", "enable_alerts": False, "quiet_mode": True})
+        self.assertTrue(res["ok"])
+        self.assertTrue(os.path.exists(self.engine.notifier.security_wav))
+
+        ev = self.engine.wait_event(timeout_sec=5.0)
+        self.assertEqual(ev["event"], "exception")
+        self.assertTrue(ev.get("security_check"))
+        self.assertEqual(self.engine.state, "PAUSED_NEED_USER")
+        self.assertTrue(any(h.get("kind") == "security_check" for h in self.engine.notifier.history))
+
+        # 模拟用户在浏览器中手动通过安全核验（弹窗消失）：引擎应在约 2~3 秒内自动恢复 RUNNING
+        fake.has_sec = False
+        for _ in range(25):
+            if self.engine.state == "RUNNING":
+                break
+            time.sleep(0.2)
+        self.assertEqual(self.engine.state, "RUNNING")
+
+        # 处于 WAITING_QUIZ 时执行手动切下一集：应自动切回 RUNNING 并清空旧 pending_quiz
+        with self.engine._lock:
+            self.engine.state = "WAITING_QUIZ"
+            self.engine.pending_quiz = {"summary": "旧题"}
+        nxt = self.engine.control("next_video")
+        self.assertTrue(nxt["ok"])
+        self.assertEqual(self.engine.state, "RUNNING")
+        self.assertIsNone(self.engine.pending_quiz)
+
+    def test_stop_interrupts_cooldown_and_report_resets_across_sessions(self):
+        # 1. stop() 必须立即打断答题冷却等待，不得在停止后继续提交或把 STOPPED 改回 RUNNING
+        self.engine.humanize = True
+        self.engine.submit_cooldown_min = 20.0
+        self.engine.submit_cooldown_max = 20.0
+        self.engine.mode = "web"
+        self.engine.state = "WAITING_QUIZ"
+        self.engine.check_mode = False
+        self.engine._last_submit_at = time.monotonic()
+        self.engine._stop_flag.clear()
+        self.engine.pending_quiz = {"summary": "测试中断题"}
+
+        import threading
+
+        res_box = {}
+        t = threading.Thread(
+            target=lambda: res_box.update(self.engine.answer_quiz({"stage": "verified", "selected_options": ["A"]}))
+        )
+        t0 = time.monotonic()
+        t.start()
+        time.sleep(0.15)
+        self.engine.stop(silent=False)
+        t.join(timeout=3.0)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(t.is_alive())
+        self.assertLess(elapsed, 2.0)
+        self.assertFalse(res_box.get("ok"))
+        self.assertEqual(self.engine.state, "STOPPED")
+        self.assertEqual(len(self.fake_web.submitted_answers), 0)
+
+        # 2. 第二次 start() 重置 last_report_path，且仅跳过语音题时 stop() 也导出复盘报告
+        self.engine.humanize = False
+        self.assertTrue(self.engine.start({"mode": "web", "enable_alerts": False})["ok"])
+        self.engine.videos_completed = 1
+        self.engine.report_writer.record_video("第1次视频", 60.0)
+        self.engine.stop(silent=False)
+        first_report = self.engine.last_report_path
+        self.assertTrue(first_report and os.path.exists(first_report))
+
+        self.assertTrue(self.engine.start({"mode": "web", "enable_alerts": False})["ok"])
+        self.assertEqual(self.engine.last_report_path, "")
+        self.engine.speech_skipped_count = 1
+        self.engine.report_writer.record_skipped_speech("口语练习1", "https://example/s1", "需要录音")
+        self.engine.stop(silent=False)
+        second_report = self.engine.last_report_path
+        self.assertTrue(second_report and os.path.exists(second_report))
+        self.assertNotEqual(first_report, second_report)
+
+    def test_submitted_quiz_last_unit_completes_instead_of_infinite_loop(self):
+        class FakeLastDoneQuizBackend:
+            def connect(self, tab_id="", title_keyword=""):
+                return {"id": "q1", "title": "作业 6.5", "url": "https://www.yuketang.cn/exercise/65"}
+
+            def disconnect(self):
+                pass
+
+            def set_keepalive_active(self, active):
+                pass
+
+            def set_force_mute(self, enabled):
+                pass
+
+            def probe_state(self, auto_mute=False, playback_rate=1.0):
+                return {
+                    "title": "作业 6.5",
+                    "url": "https://www.yuketang.cn/exercise/65",
+                    "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                    "quiz": {
+                        "detected": True,
+                        "text_preview": "提交成功 本题得分：1分 我的答案：正确 正确答案：正确",
+                        "options": ["正确", "错误"],
+                    },
+                    "has_unfinished_hint": False,
+                }
+
+            def click_next_video(self, custom_selector="", skip_strategies=None):
+                return {"clicked": False, "reason": "no next unit"}
+
+        self.engine.web_backend = FakeLastDoneQuizBackend()
+        res = self.engine.start({"mode": "web", "enable_alerts": False})
+        self.assertTrue(res["ok"])
+        ev = self.engine.wait_event(timeout_sec=5.0)
+        self.assertEqual(ev["event"], "completed")
+        self.assertEqual(self.engine.state, "COMPLETED")
+
+    def test_long_url_quiz_sig_not_truncated_and_auto_advances_after_answer(self):
+        long_url = "https://www.yuketang.cn/ai-workspace/lms-graph/33450448/exercise/90080281?node_id=17107989&is_chapter=1"
+
+        class FakeLongUrlQuizBackend:
+            def __init__(self):
+                self.url = long_url
+                self.title = "6.1 作业"
+                self.switched = False
+
+            def connect(self, tab_id="", title_keyword=""):
+                return {"id": "l1", "title": self.title, "url": self.url}
+
+            def disconnect(self):
+                pass
+
+            def set_keepalive_active(self, active):
+                pass
+
+            def set_force_mute(self, enabled):
+                pass
+
+            def probe_state(self, auto_mute=False, playback_rate=1.0):
+                if not self.switched:
+                    return {
+                        "title": self.title,
+                        "url": self.url,
+                        "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                        "quiz": {
+                            "detected": True,
+                            "text_preview": "下列关于 C++ 指针和内存地址的描述哪一项是完全正确的？ A. 选项一 B. 选项二",
+                            "options": ["A. 选项一", "B. 选项二"],
+                            "has_visual_media": False,
+                        },
+                    }
+                return {
+                    "title": "6.2 下一节视频",
+                    "url": "https://www.yuketang.cn/ai-workspace/lms-graph/33450448/video/90080282",
+                    "video": {"found": True, "duration": 120, "currentTime": 1, "remaining": 119, "paused": False, "ended": False, "src": "v2.mp4"},
+                    "quiz": {"detected": False},
+                }
+
+            def submit_quiz_answer(self, selected_options=None, text_answer=""):
+                return {"ok": True, "submitted": True}
+
+            def click_next_video(self, custom_selector="", skip_strategies=None):
+                self.switched = True
+                return {"clicked": True, "via": "sidebar_flat_next"}
+
+        fake = FakeLongUrlQuizBackend()
+        self.engine.web_backend = fake
+        self.assertTrue(self.engine.start({"mode": "web", "check_mode": False, "enable_alerts": False, "text_first_quiz": True})["ok"])
+        ev = self.engine.wait_event(timeout_sec=5.0)
+        self.assertEqual(ev["event"], "quiz_detected")
+        ans = self.engine.answer_quiz({"stage": "verified", "selected_options": ["A"]})
+        self.assertTrue(ans["ok"])
+        # 签名不应被截断为 120 字符，下一轮循环应识别为刚答过的独立习题页并自动切向下一节，而不重复推题
+        self.assertGreater(len(self.engine._last_answered_sig), 120)
+        for _ in range(30):
+            if fake.switched:
+                break
+            time.sleep(0.2)
+        self.assertTrue(fake.switched)
+        self.assertEqual(self.engine.state, "RUNNING")
 
 
 if __name__ == "__main__":

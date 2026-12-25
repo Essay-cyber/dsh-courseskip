@@ -77,6 +77,7 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
             self._drag_pos: Optional[QPoint] = None
             self._collapsed = False
             self._last_state = "IDLE"
+            self._last_need_manual = False
             self._syncing = False
             self._offline_count = 0
 
@@ -167,7 +168,7 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
             cfg1.addStretch(1)
             cfg1.addWidget(QLabel("延迟(s):"))
             self.spin_delay = QDoubleSpinBox()
-            self.spin_delay.setRange(0.5, 5.0)
+            self.spin_delay.setRange(0.2, 10.0)
             self.spin_delay.setSingleStep(0.5)
             self.spin_delay.setValue(1.5)
             self.spin_delay.valueChanged.connect(self.on_change_delay)
@@ -388,7 +389,7 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
 
         def refresh(self) -> None:
             try:
-                res = client.request("/api/status", {"log_limit": 12})
+                res = client.request("/api/status", {"log_limit": 12}, timeout=2.0)
                 self._offline_count = 0
             except Exception:
                 self._offline_count += 1
@@ -411,6 +412,10 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
             self.btn_manual_ok.setVisible(need_manual)
             if need_manual:
                 self.warn_lbl.setText(f"需要人工处理：{st.get('last_error') or '请处理后点击下方继续'}")
+            if need_manual != self._last_need_manual:
+                self._last_need_manual = need_manual
+                if not self._collapsed:
+                    self.adjustSize()
 
             self.video_lbl.setText(f"当前视频：{st.get('current_video_title') or '未识别'}")
             rec = dur.get("recorded_duration_sec")
@@ -608,8 +613,8 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
 
     delay_spin = tk.Spinbox(
         cfg1,
-        from_=0.5,
-        to=5.0,
+        from_=0.2,
+        to=10.0,
         increment=0.5,
         width=5,
         textvariable=delay_var,
@@ -787,7 +792,7 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
 
     def refresh() -> None:
         try:
-            res = client.request("/api/status", {"log_limit": 10})
+            res = client.request("/api/status", {"log_limit": 10}, timeout=2.0)
             st = res.get("status") or {}
             dur = st.get("duration_tracker") or {}
             cur_state = st.get("state", "IDLE")

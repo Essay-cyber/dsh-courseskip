@@ -67,6 +67,7 @@ class Notifier:
         os.makedirs(self.sound_dir, exist_ok=True)
         self.error_wav = os.path.join(self.sound_dir, "alert_error.wav")
         self.completed_wav = os.path.join(self.sound_dir, "alert_completed.wav")
+        self.security_wav = os.path.join(self.sound_dir, "alert_security.wav")
         self.quiet_mode: bool = False
         self.history: List[dict] = []
         self._ensure_sounds()
@@ -84,19 +85,65 @@ class Notifier:
                 self.completed_wav,
                 [(523.25, 0.13), (659.25, 0.13), (783.99, 0.13), (1046.50, 0.32)],
             )
+        if not os.path.exists(self.security_wav) or os.path.getsize(self.security_wav) < 100:
+            # 安全核验专属强提示音：醒目三连高音警报循环两轮（C6 -> A5 -> C6），确保用户清晰听到
+            _synthesize_wav(
+                self.security_wav,
+                [
+                    (1046.50, 0.15), (0.0, 0.05), (880.0, 0.12), (0.0, 0.05), (1046.50, 0.20),
+                    (0.0, 0.18),
+                    (1046.50, 0.15), (0.0, 0.05), (880.0, 0.12), (0.0, 0.05), (1174.66, 0.28),
+                ],
+            )
 
     def _is_headless(self) -> bool:
         return os.environ.get("DSH_COURSESKIP_HEADLESS_ALERTS") == "1"
 
-    def play_sound(self, kind: str) -> None:
-        if self._is_headless() or self.quiet_mode or winsound is None:
+    def play_sound(self, kind: str, force: bool = False) -> None:
+        if self._is_headless() or winsound is None:
             return
-        wav_path = self.completed_wav if kind == "completed" else self.error_wav
+        if self.quiet_mode and not force:
+            return
+        if kind == "completed":
+            wav_path = self.completed_wav
+        elif kind == "security":
+            wav_path = self.security_wav
+        else:
+            wav_path = self.error_wav
+
+        if kind == "security":
+            # 安全核验专属：独立线程稍延迟 180ms 后同步完整播放 WAV，彻底避免被同时弹出的 MessageBoxW 系统音掐断！
+            def _security_audio_thread() -> None:
+                import time as _t
+                _t.sleep(0.18)
+                played = False
+                try:
+                    if os.path.exists(wav_path):
+                        winsound.PlaySound(wav_path, winsound.SND_FILENAME)
+                        played = True
+                except Exception:
+                    played = False
+                if not played:
+                    try:
+                        for freq in (1046, 880, 1046, 1175):
+                            winsound.Beep(freq, 200)
+                    except Exception:
+                        try:
+                            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                        except Exception:
+                            pass
+
+            threading.Thread(target=_security_audio_thread, name="courseskip-sec-sound", daemon=True).start()
+            return
+
         try:
             if os.path.exists(wav_path):
                 winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
-            else:
-                winsound.MessageBeep(winsound.MB_ICONASTERISK if kind == "completed" else winsound.MB_ICONEXCLAMATION)
+                return
+        except Exception:
+            pass
+        try:
+            winsound.MessageBeep(winsound.MB_ICONASTERISK if kind == "completed" else winsound.MB_ICONEXCLAMATION)
         except Exception:
             pass
 
@@ -123,6 +170,13 @@ class Notifier:
         self.play_sound("completed")
         self.show_popup(title, message, kind="completed")
 
+    def notify_security_check(self, title: str, message: str) -> None:
+        """安全核验/人机验证专属强提醒：强制播放警报音效（穿透免打扰）+ 置顶弹窗 + 系统气泡通知。"""
+        self.history.append({"kind": "security_check", "title": title, "message": message})
+        self.play_sound("security", force=True)
+        self.show_popup(title, message, kind="error")
+        self.notify_toast(title, message)
+
     def notify_toast(self, title: str, message: str) -> None:
         """发送不抢焦点的 Windows 右下角轻量系统气泡通知（0 第三方依赖）。"""
         self.history.append({"kind": "toast", "title": title, "message": message})
@@ -131,8 +185,8 @@ class Notifier:
 
         def _toast_thread() -> None:
             try:
-                safe_title = str(title or "dsh-courseskip").replace("'", "''")[:64]
-                safe_msg = str(message or "").replace("'", "''").replace("\n", " ")[:180]
+                safe_title = str(title or "dsh-courseskip").replace("\r", " ").replace("\n", " ")[:64].replace("'", "''")
+                safe_msg = str(message or "").replace("\r", " ").replace("\n", " ")[:180].replace("'", "''")
                 ps = (
                     "Add-Type -AssemblyName System.Windows.Forms; "
                     "Add-Type -AssemblyName System.Drawing; "
