@@ -1,6 +1,6 @@
 # dsh-courseskip
 
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.1--rc.2-4EA8DE)](#安装指南)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.1--rc.2%20%3C0.5.0-4EA8DE)](#安装指南)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6)](#环境要求)
 [![License](https://img.shields.io/badge/License-MIT-green)](./LICENSE)
 
@@ -35,7 +35,7 @@
 ## 环境要求
 
 - **操作系统**：Windows 10 / 11
-- **DeepSeek Harness**：`>=0.2.1-rc.2 <0.3.0`（`desktop` profile）
+- **DeepSeek Harness**：`>=0.2.1-rc.2 <0.5.0`（`desktop` profile；已在 `0.4.0-rc.1` 上验证）
 - **Node.js**：`>=20.0.0`
 - **Python**：自动复用 DeepSeek Harness 内置的 Python 3.12 运行时（零额外 `pip` 安装即可运行；若环境装有 `PySide6` 会自动升级为 Qt 悬浮窗）
 

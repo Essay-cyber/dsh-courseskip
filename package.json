@@ -1,6 +1,6 @@
 {
   "name": "dsh-courseskip",
-  "version": "1.2.1",
+  "version": "1.2.4",
   "description": "DeepSeek Harness 智能刷课插件：支持网页端与原生桌面端最小化后台刷课、视频时长计时与自动切集、题目画面直映 DeepSeek 自主做题、检查模式二次复核、桌面调试悬浮窗及弹窗音效提醒。",
   "author": "Essay-cyber",
   "type": "module",
@@ -25,7 +25,7 @@
   ],
   "engines": {
     "node": ">=20.0.0",
-    "dsh": ">=0.2.1-rc.2 <0.3.0"
+    "dsh": ">=0.2.1-rc.2 <0.5.0"
   },
   "dsh": {
     "manifestVersion": 1,
@@ -37,7 +37,7 @@
       "listedByDefault": true
     },
     "compatibility": {
-      "dsh": ">=0.2.1-rc.2 <0.3.0",
+      "dsh": ">=0.2.1-rc.2 <0.5.0",
       "node": ">=20",
       "systems": [
         "win32"

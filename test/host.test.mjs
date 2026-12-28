@@ -2,7 +2,7 @@
  * dsh-courseskip 宿主端集成与单元测试（Node.js built-in test runner）。
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -14,6 +14,16 @@ import { createUpdateNotifier } from '../lib/whatsnew.js';
 // 测试期间禁止弹出真实系统消息框与悬浮窗
 process.env.DSH_COURSESKIP_HEADLESS_ALERTS = '1';
 process.env.DSH_COURSESKIP_NO_OVERLAY = '1';
+
+test('包清单的 DSH 兼容声明一致并覆盖当前 0.4 系列', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  // 版本号由发版流程递增，测试只校验格式，不能写死某个版本。
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(manifest.engines.node, '>=20.0.0');
+  assert.equal(manifest.engines.dsh, '>=0.2.1-rc.2 <0.5.0');
+  assert.equal(manifest.dsh.compatibility.dsh, manifest.engines.dsh);
+  assert.equal(manifest.dsh.compatibility.node, '>=20');
+});
 
 function createMockCtx(mockAttachments) {
   const registered = new Map();
