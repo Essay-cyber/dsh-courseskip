@@ -79,7 +79,7 @@ test('图像附件注入严格透传宿主 ref（防止 ATTACHMENT_CORRUPT）', 
   writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
 
   try {
-    // 模拟宿主有损重编码为 webp 并修改尺寸
+    // 模拟宿主有损重编码为 webp 并修改尺寸，同时夹带 undefined 与非有限数值字段
     const mockCtx = createMockCtx({
       async saveImages(items) {
         assert.equal(items.length, 1);
@@ -91,6 +91,9 @@ test('图像附件注入严格透传宿主 ref（防止 ATTACHMENT_CORRUPT）', 
             bytes: 4321,
             width: 800,
             height: 600,
+            optionalMeta: undefined,
+            badNum: Number.NaN,
+            negZero: -0,
           },
         ];
       },
@@ -102,6 +105,33 @@ test('图像附件注入严格透传宿主 ref（防止 ATTACHMENT_CORRUPT）', 
     assert.equal(admitted.image.bytes, 4321);
     assert.equal(admitted.image.width, 800);
     assert.equal(admitted.image.height, 600);
+    assert.equal(Object.hasOwn(admitted.image, 'optionalMeta'), false);
+    assert.equal(Object.hasOwn(admitted.image, 'badNum'), false);
+    assert.equal(Object.hasOwn(admitted.image, 'negZero'), false);
+
+    // 扩展名为 .png 但文件头实际为 JPEG 魔数时，按真实格式上报 image/jpeg
+    const fakePngPath = join(dir, 'actually-jpeg.png');
+    writeFileSync(
+      fakePngPath,
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]),
+    );
+    const jpegCtx = createMockCtx({
+      async saveImages(items) {
+        assert.equal(items[0].mediaType, 'image/jpeg');
+        return [
+          {
+            attachmentId: 'sha256:def456',
+            mediaType: 'image/jpeg',
+            bytes: 12,
+            width: 1,
+            height: 1,
+          },
+        ];
+      },
+    });
+    const jpegAdmitted = await admitImageAttachment(jpegCtx, fakePngPath, 'actually-jpeg.png');
+    assert.ok(jpegAdmitted.image);
+    assert.equal(jpegAdmitted.image.mediaType, 'image/jpeg');
 
     // 未挂载 attachments 时降级为文本提示
     const fallbackCtx = createMockCtx(undefined);

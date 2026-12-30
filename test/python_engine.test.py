@@ -876,6 +876,157 @@ class TestCourseSkipEngine(unittest.TestCase):
         self.assertTrue(fake.switched)
         self.assertEqual(self.engine.state, "RUNNING")
 
+    def test_answer_paper_security_check_does_not_report_success(self) -> None:
+        class FakePaperSecBackend:
+            def submit_whole_paper(self, answers, submit=True):
+                return {
+                    "ok": False,
+                    "stage": "security_check",
+                    "submitted": False,
+                    "security_check": True,
+                    "security_reason": "交卷后弹出轨迹安全核验",
+                    "applied": [{"index": 1, "selected_options": ["A"]}],
+                    "confirm_clicks": ["交卷"],
+                    "error": "点击【交卷】后页面弹出安全核验，尚未完成交卷，请手动完成核验后继续。",
+                }
+
+        self.engine.mode = "web"
+        self.engine.state = "WAITING_QUIZ"
+        self.engine.check_mode = False
+        self.engine.web_backend = FakePaperSecBackend()
+        self.engine.pending_quiz = {
+            "kind": "paper",
+            "summary": "测试整卷安全核验",
+            "quiz_sig": "paper-sec-sig",
+            "paper_context": {
+                "is_paper": True,
+                "questions": [
+                    {"index": 1, "type": "single", "stem": "Q1", "options": [{"label": "A", "text": "A"}, {"label": "B", "text": "B"}], "blanks": 0},
+                    {"index": 2, "type": "single", "stem": "Q2", "options": [{"label": "A", "text": "A"}, {"label": "B", "text": "B"}], "blanks": 0},
+                ],
+            },
+        }
+        res = self.engine.answer_paper({
+            "stage": "verified",
+            "answers": [
+                {"index": 1, "selected_options": ["A"]},
+                {"index": 2, "selected_options": ["B"]},
+            ],
+        })
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("security_check"))
+        self.assertEqual(res.get("stage"), "security_check")
+        self.assertEqual(self.engine.state, "PAUSED_NEED_USER")
+        self.assertEqual(self.engine.quizzes_answered, 0)
+        self.assertEqual(self.engine._last_answered_sig, "")
+        self.assertTrue(any(h.get("kind") == "security_check" for h in self.engine.notifier.history))
+
+    def test_single_quiz_security_check_clears_last_answered_sig(self) -> None:
+        class FakePostSecBackend:
+            def submit_quiz_answer(self, selected_options=None, text_answer=""):
+                return {"ok": True, "submitted": True}
+
+            def probe_state(self, auto_mute=False, playback_rate=1.0):
+                return {"security_check": {"detected": True, "reason": "提交后弹出安全核验"}}
+
+        self.engine.mode = "web"
+        self.engine.state = "WAITING_QUIZ"
+        self.engine.check_mode = False
+        self.engine.web_backend = FakePostSecBackend()
+        self.engine.pending_quiz = {"summary": "安全核验单题", "quiz_sig": "url|sig-1"}
+        res = self.engine.answer_quiz({"stage": "verified", "selected_options": ["A"]})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res.get("security_check"))
+        self.assertEqual(self.engine.state, "PAUSED_NEED_USER")
+        self.assertEqual(self.engine._last_answered_sig, "")
+        self.assertEqual(self.engine._last_answered_at, 0.0)
+
+    def test_standalone_quiz_last_unit_completes_and_no_infinite_cache_loop(self) -> None:
+        class FakeLastQuizBackend:
+            def connect(self, tab_id="", title_keyword=""):
+                return {"id": "lq1", "title": "末节习题", "url": "https://example.edu/exercise/last"}
+
+            def disconnect(self):
+                pass
+
+            def set_keepalive_active(self, active):
+                pass
+
+            def set_force_mute(self, enabled):
+                pass
+
+            def probe_state(self, auto_mute=False, playback_rate=1.0):
+                return {
+                    "title": "末节习题",
+                    "url": "https://example.edu/exercise/last",
+                    "video": {"found": False, "duration": 0, "currentTime": 0, "remaining": 0, "paused": False, "ended": False, "src": ""},
+                    "quiz": {
+                        "detected": True,
+                        "text_preview": "这是一道独立末节习题测试题干内容？ A. 正确 B. 错误",
+                        "options": ["A. 正确", "B. 错误"],
+                        "has_visual_media": False,
+                    },
+                    "has_unfinished_hint": False,
+                }
+
+            def submit_quiz_answer(self, selected_options=None, text_answer=""):
+                return {"ok": True, "submitted": True}
+
+            def click_next_video(self, custom_selector="", skip_strategies=None):
+                return {"clicked": False, "reason": "no next unit"}
+
+        self.engine.web_backend = FakeLastQuizBackend()
+        self.assertTrue(self.engine.start({"mode": "web", "check_mode": False, "enable_alerts": False, "text_first_quiz": True})["ok"])
+        ev = self.engine.wait_event(timeout_sec=5.0)
+        self.assertEqual(ev["event"], "quiz_detected")
+        self.assertTrue(self.engine.answer_quiz({"stage": "verified", "selected_options": ["A"]})["ok"])
+        ev_done = self.engine.wait_event(timeout_sec=6.0)
+        self.assertEqual(ev_done["event"], "completed")
+        self.assertEqual(self.engine.state, "COMPLETED")
+        self.assertEqual(self.engine._last_answered_sig, "")
+
+    def test_unipus_retry_screenshot_does_not_double_push_event(self) -> None:
+        class FakeUnipusRetryShotBackend:
+            def submit_quiz_answer(self, selected_options=None, text_answer=""):
+                return {"ok": True, "submitted": True}
+
+            def probe_feedback_and_correct_answers(self):
+                return {"has_feedback": True, "all_correct": False, "has_redo_button": True, "correct_options": [], "correct_texts": []}
+
+            def capture_screenshot(self, out_path):
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(b"\x89PNG\r\n\x1a\n")
+                return {"path": out_path, "width": 640, "height": 360}
+
+            def click_redo_quiz(self):
+                return {"clicked": True, "label": "重做"}
+
+        self.engine.mode = "web"
+        self.engine.state = "WAITING_QUIZ"
+        self.engine.check_mode = False
+        self.engine.retry_with_correct_answer = True
+        self.engine.web_backend = FakeUnipusRetryShotBackend()
+        self.engine.pending_quiz = {"summary": "U校园截图重试题"}
+        with self.engine._event_cond:
+            self.engine._pending_events.clear()
+        res = self.engine.answer_quiz({"stage": "verified", "selected_options": ["A"]})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res.get("needs_retry_from_screenshot"))
+        self.assertTrue(os.path.exists(res.get("screenshot_path", "")))
+        with self.engine._event_cond:
+            self.assertEqual(len(self.engine._pending_events), 0)
+
+    def test_control_resume_clears_last_error(self) -> None:
+        self.engine.mode = "web"
+        self.engine.state = "PAUSED_NEED_USER"
+        self.engine.last_error = "历史异常信息"
+        self.engine._stop_flag.set()
+        res = self.engine.control("resume")
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.engine.state, "RUNNING")
+        self.assertEqual(self.engine.last_error, "")
+
 
 if __name__ == "__main__":
     unittest.main()

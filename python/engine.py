@@ -699,7 +699,6 @@ class CourseSkipEngine:
                                 }
                                 self._last_quiz_pushed_at = time.monotonic()
                             self.log("[试做纠错] 系统已展示正确答案但格式较复杂，已截图并点击重做，推送给 DeepSeek 照抄修改...")
-                            self._push_event("quiz_detected", {"screenshot_path": shot["path"]})
                             return {
                                 "ok": True,
                                 "needs_retry_from_screenshot": True,
@@ -955,6 +954,17 @@ class CourseSkipEngine:
             self.log(f"整卷自动填写/交卷异常：{e}")
             return {"ok": False, "error": f"整卷自动填写/交卷异常：{e}", "status": self.status_snapshot()}
         if not submit_res.get("ok"):
+            if submit_res.get("security_check"):
+                self._trigger_security_check(str(submit_res.get("security_reason") or "整卷交卷后弹出安全核验"))
+                return {
+                    "ok": False,
+                    "security_check": True,
+                    "stage": "security_check",
+                    "error": submit_res.get("error") or "交卷后弹出安全核验",
+                    "applied": submit_res.get("applied") or [],
+                    "confirm_clicks": submit_res.get("confirm_clicks") or [],
+                    "status": self.status_snapshot(),
+                }
             tip = str(submit_res.get("error") or "未知原因")
             applied = submit_res.get("applied") or []
             self.log(f"整卷未能完成交卷（{submit_res.get('stage') or '-'}）：{tip}")
@@ -1086,7 +1096,8 @@ class CourseSkipEngine:
                 adopted_tabs.append(adopt_new_tab(fresh[0]))
             opened_new_tab = bool(adopted_tabs)
             for step in range(9):
-                time.sleep(0.75 if step else 0.35)
+                if self._stop_flag.wait(timeout=0.75 if step else 0.35):
+                    break
                 probed: Dict[str, Any] = {}
                 try:
                     probed = self.web_backend.probe_state(auto_mute=auto_mute, playback_rate=playback_rate) or {}
@@ -1276,9 +1287,13 @@ class CourseSkipEngine:
             if act == "resume":
                 if self.state in ("PAUSED", "PAUSED_NEED_USER", "WAITING_QUIZ"):
                     self.state = "RUNNING"
+                    self.last_error = ""
                     self.pending_quiz = None
                     self._waiting_security_clear = False
                     self.tracker.resume()
+                    if not self._stop_flag.is_set() and (self._worker is None or not self._worker.is_alive()):
+                        self._worker = threading.Thread(target=self._loop, name="courseskip-loop", daemon=True)
+                        self._worker.start()
                     if self.prevent_sleep:
                         self.power_guard.enable_prevent_sleep()
                     if self.mode == "web" and hasattr(self.web_backend, "set_keepalive_active"):
@@ -1438,6 +1453,8 @@ class CourseSkipEngine:
             self.state = "PAUSED_NEED_USER"
             self.last_error = msg
             self.pending_quiz = None
+            self._last_answered_sig = ""
+            self._last_answered_at = 0.0
             self._waiting_security_clear = True
             self.tracker.pause()
             self.power_guard.disable_prevent_sleep()
@@ -1719,6 +1736,7 @@ class CourseSkipEngine:
         done_quiz_tried: List[str] = []
         done_quiz_rounds: int = 0
         done_quiz_retry_at: float = 0.0
+        ans_switch_fails: int = 0
         last_completed_unit_url: str = ""
         consecutive_completed_skips: int = 0
         initial_web_url: str = ""
@@ -1801,6 +1819,7 @@ class CourseSkipEngine:
                     if page_url and last_video_url and page_url != last_video_url:
                         last_video_time = None
                         stagnant_ticks = 0
+                        ans_switch_fails = 0
                         with self._lock:
                             if self.tracker.active:
                                 self.tracker.clear_previous()
@@ -2025,11 +2044,24 @@ class CourseSkipEngine:
                             if not video.get("found"):
                                 self.log("当前独立习题页已提交完成，自动切换至下一节...")
                                 before_ans_id = (page_url, str(video.get("src") or ""), title)
-                                ans_switched, _, _ = self._switch_web_next_multi(before_ans_id, max_attempts=4)
+                                ans_switched, any_ans_clicked, _ = self._switch_web_next_multi(before_ans_id, max_attempts=4)
                                 if ans_switched:
                                     self._last_answered_sig = ""
+                                    ans_switch_fails = 0
+                                elif not any_ans_clicked and not probed.get("has_unfinished_hint"):
+                                    self._last_answered_sig = ""
+                                    ans_switch_fails = 0
+                                    self._trigger_completed()
                                 else:
-                                    self._stop_flag.wait(timeout=1.5)
+                                    ans_switch_fails += 1
+                                    if ans_switch_fails >= 2:
+                                        self._last_answered_sig = ""
+                                        ans_switch_fails = 0
+                                        self._trigger_exception(
+                                            f"独立习题页「{title}」已提交，但连续多轮切集未跳转，已暂停以防重复提交，请手动切到下一节后继续。"
+                                        )
+                                    else:
+                                        self._stop_flag.wait(timeout=1.5)
                             continue
 
                         # 1.0 整卷（同页多题）：一次推送结构化全卷，等待 courseskip_answer_paper 整卷作答并自动交卷
@@ -2097,6 +2129,10 @@ class CourseSkipEngine:
                             c_opts = list(cached.get("selected_options") or [])
                             c_txt = str(cached.get("text_answer") or "")
                             self.log(f"[本地题库命中｜0 Token] 匹配到历史答案（选项={c_opts}，填空={c_txt[:30]}），直接自动填写提交...")
+                            self._wait_submit_cooldown()
+                            self._pace(self.submit_lead_min, self.submit_lead_max)
+                            if self._stop_flag.is_set():
+                                break
                             try:
                                 c_res = self.web_backend.submit_quiz_answer(selected_options=c_opts, text_answer=c_txt)
                                 if c_res.get("ok") and c_res.get("submitted", True):

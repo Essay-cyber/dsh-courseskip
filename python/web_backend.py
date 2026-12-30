@@ -1329,15 +1329,31 @@ class WebCDPBackend:
                 const t = (el.innerText || '').trim();
                 return t.length <= 16 && /(再做一次|重做|重新作答|Try\\s*Again|Redo)/i.test(t);
               }});
-            const mainText = docs.map(d => (d.body && d.body.innerText ? d.body.innerText.slice(0, 2200) : '')).join('\\n');
+            const mainText = docs.map(d => {{
+              if (!d.body) return '';
+              const parts = [];
+              for (const ch of Array.from(d.body.children || [])) {{
+                if (!isInExcludedZone(ch)) parts.push(ch.innerText || '');
+              }}
+              const joined = parts.join('\\n').trim();
+              return (joined || d.body.innerText || '').slice(0, 2200);
+            }}).join('\\n');
+            const anySubmitBtn = Boolean(docs
+              .flatMap(d => Array.from(d.querySelectorAll('button, input[type="submit"], [role="button"]')))
+              .find(el => {{
+                if (!isVisible(el) || isInExcludedZone(el)) return false;
+                const t = (el.innerText || el.value || '').trim();
+                return t.length <= 16 && /^(提交|提交答案|交卷|核对答案|确认提交|Submit|Check)$/i.test(t);
+              }}));
             const hasDoneHint = /(已完成|已提交|已批改|已交卷|提交成功|查看解析|答案解析|我的答案|正确答案|我的成绩|最终成绩|本次得分|本题得分)/.test(mainText);
+            const hasStrictSubmitDone = /(已提交|提交成功|已交卷|我的答案|正确答案|本题得分|本次得分)/.test(mainText);
             if (
               !activeSubmitBtn
               && !hasRedoBtn
               && editableTextBoxes.length === 0
               && (
-                (inputs.length === 0 && (allVisibleInputs.length >= 2 || (isQuizOrExamUrl && hasDoneHint)))
-                || (hasDoneHint && (isQuizOrExamUrl || /(我的答案|正确答案|提交成功)/.test(mainText)))
+                (inputs.length === 0 && !anySubmitBtn && (allVisibleInputs.length >= 2 || (isQuizOrExamUrl && hasDoneHint)))
+                || (inputs.length > 0 && hasStrictSubmitDone)
               )
             ) {{
               completedReadonly = {{ detected: true, reason: '已提交/已完成的只读习题回顾页' }};
@@ -2252,7 +2268,7 @@ class WebCDPBackend:
         except Exception:
             real_clicked = False
         time.sleep(random.uniform(0.6, 0.95))
-        dom_fallback_done = bool(real_clicked)
+        dom_fallback_done = False
         if not real_clicked:
             # 坐标不可用时退回 DOM click 交卷
             self.evaluate(_paper_js(locate_body.replace("__CLICK__", "true")))
@@ -2308,6 +2324,24 @@ class WebCDPBackend:
             except Exception:
                 last_state = {}
             url_now = str(last_state.get("url") or "")
+            sec_after = last_state.get("security_check") or {}
+            if sec_after.get("detected"):
+                return {
+                    "ok": False,
+                    "stage": "security_check",
+                    "submitted": False,
+                    "security_check": True,
+                    "security_reason": str(sec_after.get("reason") or "交卷后弹出安全核验"),
+                    "applied": apply_res.get("applied") or [],
+                    "clicked_label": clicked_label,
+                    "confirm_clicks": confirm_clicks,
+                    "url_before": url_before,
+                    "url_after": url_now,
+                    "quiz_after": False,
+                    "left_exam": False,
+                    "click_method": "cdp-mouse" if real_clicked else "dom",
+                    "error": "点击【交卷】后页面弹出安全核验，尚未完成交卷，请手动完成核验后继续。",
+                }
             quiz_now = bool((last_state.get("quiz") or {}).get("detected"))
             if url_now and url_before and url_now != url_before:
                 left_exam = True
@@ -2437,7 +2471,7 @@ class WebCDPBackend:
             }};
             const boxes = docs
               .flatMap(d => Array.from(d.querySelectorAll('textarea, input[type="text"], input:not([type])')))
-              .filter(el => isVisible(el) && !el.disabled && !el.readOnly && !isNonQuizInput(el));
+              .filter(el => isVisible(el) && !isInExcludedZone(el) && !el.disabled && !el.readOnly && !isNonQuizInput(el));
             const setControlledValue = (box, val) => {{
               const win = (box.ownerDocument && box.ownerDocument.defaultView) || window;
               const proto = box.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
@@ -2553,7 +2587,9 @@ class WebCDPBackend:
                         "docs.push(fs[fi].contentDocument);}catch(e){}}}catch(e){}}"
                         "for(var dj=0;dj<docs.length;dj++){var bs=Array.from(docs[dj].querySelectorAll("
                         "'button, input[type=\"submit\"], a, [role=\"button\"]'));"
-                        "for(var i=0;i<bs.length;i++){var b=bs[i];var t=((b.innerText||b.value||'')+' '+(b.title||'')).trim();"
+                        "for(var i=0;i<bs.length;i++){var b=bs[i];if(b.disabled||(b.closest&&b.closest('aside, nav')))continue;"
+                        "var r=b.getBoundingClientRect();if(r.width<=2||r.height<=2)continue;"
+                        "var t=((b.innerText||b.value||'')+' '+(b.title||'')).trim();"
                         "if(want&&t.indexOf(want.slice(0,10))>=0){b.click();return true;}}}return false;})()"
                     )
                     if self.evaluate(fb):

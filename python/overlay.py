@@ -50,7 +50,7 @@ def _fmt_sec(sec: Any) -> str:
 
 
 def run_pyside6_overlay(client: OverlayApiClient) -> None:
-    from PySide6.QtCore import Qt, QTimer, QPoint
+    from PySide6.QtCore import Qt, QTimer, QPoint, Signal
     from PySide6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -68,8 +68,15 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
     )
 
     class FloatingWindow(QWidget):
+        toast_sig = Signal(str)
+        clip_sig = Signal(str)
+        tabs_sig = Signal(list)
+
         def __init__(self) -> None:
             super().__init__()
+            self.toast_sig.connect(self._show_toast)
+            self.clip_sig.connect(self._on_clip_ready)
+            self.tabs_sig.connect(self._on_tabs_ready)
             self.setWindowTitle("dsh-courseskip 调试悬浮窗")
             self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Tool)
             self.setWindowOpacity(0.95)
@@ -294,7 +301,12 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
             threading.Thread(target=_worker, daemon=True).start()
 
         def on_pause_resume(self) -> None:
-            act = "resume" if self._last_state in ("PAUSED", "PAUSED_NEED_USER", "WAITING_QUIZ") else "pause"
+            if self._last_state == "PAUSED_NEED_USER":
+                act = "resume_after_manual"
+            elif self._last_state in ("PAUSED", "WAITING_QUIZ"):
+                act = "resume"
+            else:
+                act = "pause"
             self._call_control(act)
 
         def on_toggle_check(self) -> None:
@@ -333,12 +345,7 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
                 mapping = ["none", "lock", "sleep"]
                 self._call_control("set_after_finish", {"after_finish": mapping[idx] if 0 <= idx < 3 else "none"})
 
-        def on_switch_tab_menu(self) -> None:
-            try:
-                res = client.request("/api/targets", {})
-                tabs = res.get("web_targets") or []
-            except Exception:
-                tabs = []
+        def _on_tabs_ready(self, tabs: list) -> None:
             if not tabs:
                 self._show_toast("未在 9222 端口发现可切换的网页标签页")
                 return
@@ -349,6 +356,21 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
                 act = menu.addAction(label)
                 act.triggered.connect(lambda _c=False, tab_id=tid: self._call_control("switch_web_tab", {"tab_id": tab_id}))
             menu.exec(self.btn_switch_tab.mapToGlobal(self.btn_switch_tab.rect().bottomLeft()))
+
+        def _on_clip_ready(self, report_text: str) -> None:
+            QApplication.clipboard().setText(report_text)
+            self._show_toast("已复制脱敏诊断报告到剪贴板，可直接粘贴到 GitHub Issue！")
+
+        def on_switch_tab_menu(self) -> None:
+            def _worker() -> None:
+                try:
+                    res = client.request("/api/targets", {})
+                    tabs = res.get("web_targets") or []
+                except Exception:
+                    tabs = []
+                self.tabs_sig.emit(tabs)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         def on_open_reports(self) -> None:
             self._call_control("open_reports_dir")
@@ -372,20 +394,28 @@ def run_pyside6_overlay(client: OverlayApiClient) -> None:
 
             def _worker() -> None:
                 try:
-                    client.request("/api/pick_next_point", {"delay_sec": 3.0}, timeout=8.0)
-                except Exception:
-                    pass
+                    res = client.request("/api/pick_next_point", {"delay_sec": 3.0}, timeout=8.0)
+                    if res.get("ok") and res.get("point"):
+                        self.toast_sig.emit(f"已保存下一集坐标：{res['point']}")
+                    else:
+                        self.toast_sig.emit(str(res.get("error") or "拾取失败")[:45])
+                except Exception as exc:
+                    self.toast_sig.emit(f"拾取失败：{str(exc)[:40]}")
 
             threading.Thread(target=_worker, daemon=True).start()
 
         def on_copy_diag(self) -> None:
-            try:
-                res = client.request("/api/diagnostics", {})
-                if res.get("ok") and res.get("report"):
-                    QApplication.clipboard().setText(res["report"])
-                    self._show_toast("已复制脱敏诊断报告到剪贴板，可直接粘贴到 GitHub Issue！")
-            except Exception:
-                pass
+            def _worker() -> None:
+                try:
+                    res = client.request("/api/diagnostics", {})
+                    if res.get("ok") and res.get("report"):
+                        self.clip_sig.emit(res["report"])
+                    else:
+                        self.toast_sig.emit("生成诊断报告失败")
+                except Exception:
+                    self.toast_sig.emit("获取诊断报告失败")
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         def refresh(self) -> None:
             try:
@@ -523,7 +553,8 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
         else:
             body.pack(fill="both", expand=True)
             fold_btn.config(text="折叠")
-            root.geometry(f"{win_w}x{expanded_h}")
+            target_h = expanded_h + 70 if manual_frame.winfo_ismapped() else expanded_h
+            root.geometry(f"{win_w}x{target_h}")
 
     fold_btn = tk.Button(header, text="折叠", bg=btn_bg, fg=fg, bd=0, padx=6, command=toggle_fold)
     fold_btn.pack(side="right", padx=(4, 0))
@@ -696,7 +727,12 @@ def run_tkinter_overlay(client: OverlayApiClient) -> None:
     row1.pack(fill="x", pady=(0, 4))
 
     def on_pause_resume() -> None:
-        act = "resume" if state_holder["state"] in ("PAUSED", "PAUSED_NEED_USER", "WAITING_QUIZ") else "pause"
+        if state_holder["state"] == "PAUSED_NEED_USER":
+            act = "resume_after_manual"
+        elif state_holder["state"] in ("PAUSED", "WAITING_QUIZ"):
+            act = "resume"
+        else:
+            act = "pause"
         call_ctrl(act)
 
     pause_btn = tk.Button(row1, text="暂停", bg=btn_bg, fg=fg, bd=0, pady=4, command=on_pause_resume)
